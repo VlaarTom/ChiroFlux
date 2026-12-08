@@ -163,6 +163,32 @@ class Stage:
     lam_b: float
     pcross: float
     n_paths: float
+    lam_m1: float = float("nan")
+
+
+#: Angstroms trimmed off each end of the entry stage's [0-] region when it is
+#: the bulk reference. Next to lm1 the histogram is depleted, because [0-]
+#: paths end where they cross it and histo_probability drops each path's end
+#: frames. Next to lA the [0-] ensemble hands over to [0+]. On the proline runs
+#: the bin next to lm1 alone sits +0.8 (L) and -1.3 (D) kJ/mol off the plateau.
+BULK_MARGIN = 2.0
+
+
+def bulk_window(lam_m1, lam_a, margin=BULK_MARGIN):
+    """The default bulk-water window, [lm1 + margin, lA - margin].
+
+    That is the entry stage's [0-] region, which is bulk water by
+    construction: the permeant is below the stage's state-A interface, on the
+    side it enters from. Returns None if either interface is unknown or the
+    trimmed window is empty.
+    """
+    try:
+        lo, hi = float(lam_m1) + margin, float(lam_a) - margin
+    except (TypeError, ValueError):
+        return None
+    if not (np.isfinite(lo) and np.isfinite(hi)) or lo > hi:
+        return None
+    return lo, hi
 
 
 def read_wham_header(path):
@@ -244,6 +270,7 @@ def load_stage(run_dir, wham_subdir="wham", pcross_col=3):
         lam_b=header["lB"],
         pcross=pcross,
         n_paths=n_paths,
+        lam_m1=header.get("lm1", np.nan),
     )
 
 
@@ -1171,17 +1198,92 @@ def read_perm_data(file_path):
     return float(factor), float(xi), float(tau_ref)
 
 
-def calculate_p_transit(P_A, P_M, P_B):
-    """
-    Calculates the total membrane crossing probability accoring to a Markov state model
-    with the formula:
-    P_transit =  (P_{AC} * P_{CD} * P_{DB}) / (1 - P_{DC} *P_{CD})
+def transit_probability(forward, backward):
+    """Crossing probability of the whole membrane from staged runs.
 
-    "Wouter Vervust, Daniel T. Zhang, Titus S. van Erp, An Ghysels,
-    Path sampling with memory reduction and replica exchange to reach long permeation timescales,
-    Biophysical Journal, volume 122, Issue 14, 2023"
+    The stages' interfaces m_0 < m_1 < ... < m_N (entry lA, the junctions, the
+    last lB) are treated as Markovian milestones: once the permeant crosses
+    one, where it goes next does not depend on how it got there. Seen from a
+    milestone, the trajectory is a string of excursions that alternate in
+    direction, because every return across m_i starts an excursion on the
+    other side. A forward excursion from m_i reaches m_{i+1} with probability
+    `forward[i]`, the stage's own total crossing probability. A backward one
+    reaches m_{i-1} with probability `backward[i-1]` (`mirror_back_pcross`).
+    Everything else is a return to m_i and another try.
+
+    The result is the probability that a path leaving bulk across m_0 reaches
+    m_N before it returns across m_0: P_A(lambda_B | lambda_A) of the whole
+    membrane, which is what multiplies the flux prefactor in Ghysels et al.,
+    Phys. Rev. Research 3, 033068 (2021).
+
+    Built up one stage at a time. T is the probability of reaching m_i
+    before falling back across m_0. Q is the probability that a backward
+    excursion from m_i gets back across m_0 before returning to m_i. Each
+    extends over one more stage with the same denominator:
+
+        D_i     = f_i + Q_i - f_i Q_i
+        T_{i+1} = T_i f_i / D_i,       T_1 = f_0
+        Q_{i+1} = b_i Q_i / D_i,       Q_1 = b_0
+
+    with f = `forward` and b = `backward`. This is the PPTIS recursion of
+    Moroni, Bolhuis and van Erp, J. Chem. Phys. 120, 4055 (2004), with whole
+    stages as the windows. For entry (P_A), internal (P_M) and escape (P_B)
+    stages in a symmetric bilayer, the backward probabilities are P_B and P_M
+    and the result closes to
+
+        P_transit = P_A P_M / (P_B + 2 P_M (1 - P_B))
+
+    Vervust et al., Biophys. J. 122, 2960 (2023), SI section D, derive this on
+    four states: water, leaflet, leaflet, water. Their Eq. 5 is
+    P_AB P_BC P_CD / (1 - P_CB P_BC), in which P_XY is the probability that
+    state X's next state is Y. Only P_AB is a crossing probability, P_entr.
+    P_BC is a branching ratio, k_int / (k_esc + k_int), with k = flux x
+    crossing probability. The code this replaced put the internal and escape
+    crossing probabilities straight into Eq. 5. Their Eq. 6,
+    P_entr k_int / (k_esc + 2 k_int), equals the expression above when the
+    two fluxes are equal, up to the (1 - P_B) term. That term counts excursions
+    as strictly alternating rather than as competing rates; on the proline
+    runs it changes P_transit by about 1e-5. Here the fluxes are equal in
+    principle: the internal run's lA and the mirrored escape run's lA are one
+    interface, and its inward and outward crossings alternate. Their ratio
+    therefore carries no physics, only estimator noise: 0.93 to 1.15 on the
+    proline runs, depending on which infretis flux is taken. In the paper the
+    leaflet well lies between two different interfaces (-1.1 and -1.5 nm), so
+    there the rates are needed.
+
+    In the diffusive limit this is resistors in series, 1/P_transit ~ R_entry
+    + R_internal + R_escape. That is the content of the solubility-diffusion
+    integral, so the two estimates are comparable. Multiplying the stage
+    probabilities instead, P_A P_M P_B, multiplies the conductances. That
+    treats each stage as tried once, with every failure going back to bulk.
+    It is low by a factor of about P_B (P_B + 2 P_M), seven orders of
+    magnitude on the proline runs. It also does not give P_A when P_M = P_B
+    = 1, as it must.
     """
-    return (P_A * P_M * P_B) / (1 - (P_M * P_B))
+    forward = [float(p) for p in forward]
+    backward = [float(p) for p in backward]
+    if not forward:
+        raise ValueError("No stage crossing probabilities given.")
+    if len(backward) != len(forward) - 1:
+        raise ValueError(
+            f"{len(backward)} backward crossing probabilities for "
+            f"{len(forward)} stages; there must be one per junction."
+        )
+    for value in forward + backward:
+        if not 0.0 < value <= 1.0:
+            raise ValueError(
+                f"crossing probability {value} is not in (0, 1]."
+            )
+
+    reach = forward[0]
+    fall = backward[0] if backward else None
+    for i in range(1, len(forward)):
+        step = forward[i]
+        denominator = step + fall - step * fall
+        reach *= step / denominator
+        if i < len(backward):
+            fall = backward[i] * fall / denominator
+    return reach
 
 
 
@@ -1317,7 +1419,7 @@ def permeation_process(
     pcross: Annotated[Optional[str], typer.Option("-pcross", help="-fe route only: total crossing probability of each junction, comma-separated, one per stage boundary (N stages need N-1). Last row of each earlier stage's wham/Pcross.txt. Required to reference conditional staged profiles to each other", rich_help_panel=panels.DATASET)] = None,
     overlap: Annotated[Optional[float], typer.Option("-overlap", help="-fe route only: Angstroms of each junction used to match staged profiles; unset uses the whole shared range", rich_help_panel=panels.DATASET)] = None,
     min_neff: Annotated[float, typer.Option("-min-neff", help="Drop diffusion bins with fewer effective paths than this", rich_help_panel=panels.DATASET)] = 0.0,
-    bulk: Annotated[Optional[str], typer.Option("-bulk", help="'lo,hi' window treated as bulk water, where dG is set to zero (its mean over the window). Unset uses the entry end of the profile - the first bin, in bulk water on the side the permeant enters from - which is the reference the solubility-diffusion model is written for. Give a window instead if that one bin is noisy", rich_help_panel=panels.DATASET)] = None,
+    bulk: Annotated[Optional[str], typer.Option("-bulk", help="'lo,hi' window treated as bulk water, where dG is set to zero (its mean over the window); write negative values as -bulk=-33,-27. Unset uses the entry stage's own bulk region, [lm1 + 2, lA - 2] from its wham header line, on the side the permeant enters from. That is the reference the solubility-diffusion model is written for. The single bin next to lm1 is not used alone, because it is depleted where the [0-] paths end. Without lm1 and lA in the header, the first bin is used",rich_help_panel=panels.DATASET)] = None,
     temperature: Annotated[Optional[float], typer.Option("-temperature", help="Temperature in K, for beta = 1/(R T) in R(z) = exp(beta dG)/D and for reporting dG in kJ/mol. Unset reads [engine] temperature from the -runs directories' infretis*.toml; if none records one, dG is reported in units of k_B T instead. It cannot change P: the WHAM free energy is already dG/(k_B T), and the T that converts it to kJ/mol cancels in the exponent", rich_help_panel=panels.DATASET)] = None,
     n_bootstrap: Annotated[int, typer.Option("-n-bootstrap", help="Resamples of D within its reported error, for a confidence interval on P; 0 disables", rich_help_panel=panels.MODEL)] = 2000,
     seed: Annotated[int, typer.Option("-seed", help="Random seed for the bootstrap", rich_help_panel=panels.MODEL)] = 42,
@@ -1384,9 +1486,14 @@ def permeation_process(
 
     run_dirs = _split_list(runs)
     n_stages = len(run_dirs)
-    # Filled either by stitch_runs (-runs) or from -pcross (-fe); the RETIS
-    # comparison below checks its length rather than assuming three.
+    # Filled either by stitch_runs (-runs) or from -pcross (-fe); only the
+    # -runs route also has the backward probabilities RETIS needs.
     pcrosses = []
+    backs = ([float(v) for v in _split_list(pcross_back)]
+             if pcross_back else None)
+    # The entry stage's lm1 and lA, from its wham header line: they place the
+    # bulk-water window dG is referenced to.
+    entry_interfaces = {}
     if run_dirs:
         for directory in run_dirs:
             if not os.path.isdir(directory):
@@ -1394,10 +1501,12 @@ def permeation_process(
         print(f"{n_stages} staged run(s); D from {_d_source}")
         stitched, pcrosses = stitch_runs(
             run_dirs, wham_subdir=wham_subdir, pcross_col=pcross_col,
-            pcross_back=([float(v) for v in _split_list(pcross_back)]
-                         if pcross_back else None),
-            path_norm=path_norm, symmetrize=symmetrize,
+            pcross_back=backs, path_norm=path_norm, symmetrize=symmetrize,
         )
+        if backs is None:
+            backs = mirror_back_pcross(stitched.stages)
+        entry_interfaces = {"lm1": stitched.stages[0].lam_m1,
+                            "lA": stitched.stages[0].lam_a}
         z, beta_g = free_energy_from_counts(stitched.centers, stitched.total)
         print(f"  combined profile [{z.min():.3f}, {z.max():.3f}]  "
               f"{z.size} sampled bins")
@@ -1431,27 +1540,39 @@ def permeation_process(
                   "probabilities itself.")
 
         z, beta_g = join_profiles(profiles, shifts=shifts, overlap=overlap)
+        entry_interfaces = read_wham_header(profile_paths[0])
 
+    # The solubility-diffusion model wants dG relative to the reservoir the
+    # permeant comes from (Marrink & Berendsen: "relative to bulk water"),
+    # which is the entry stage's [0-] region below its lA. Referencing to the
+    # profile's minimum instead puts zero wherever the deepest well happens to
+    # be - here an interfacial well at the stage junction - and understates
+    # every barrier by that well's depth. One bin is not enough either: the
+    # edge bin next to lm1 is where the [0-] paths end, and its depletion
+    # moved the barrier by over 1 kJ/mol on the proline runs.
     if bulk:
-        lo, hi = (float(v) for v in _split_list(bulk))
-        window = (z >= min(lo, hi)) & (z <= max(lo, hi))
-        if not window.any():
-            raise ValueError(f"-bulk {bulk} selects no bin of the joined profile.")
-        reference = float(np.mean(beta_g[window]))
-        print(f"  beta*dG referenced to the mean over [{lo}, {hi}] "
-              f"({int(window.sum())} bins)")
+        lo, hi = sorted(float(v) for v in _split_list(bulk))
+        where = "-bulk"
     else:
-        # The solubility-diffusion model wants dG relative to the reservoir
-        # the permeant comes from (Marrink & Berendsen: "relative to bulk
-        # water"), which is where the entry stage starts - the low-z end,
-        # since the stages run in ascending order along the coordinate.
-        # Referencing to the profile's minimum instead puts zero wherever the
-        # deepest well happens to be - here an interfacial well at the stage
-        # junction - and understates every barrier by that well's depth.
+        lo, hi = (bulk_window(entry_interfaces.get("lm1"),
+                              entry_interfaces.get("lA"))
+                  or (np.nan, np.nan))
+        where = (f"the entry stage's bulk, lm1 + {BULK_MARGIN:g} to "
+                 f"lA - {BULK_MARGIN:g}")
+    window = (z >= lo) & (z <= hi)
+    if window.any():
+        reference = float(np.mean(beta_g[window]))
+        print(f"  dG referenced to its mean over [{lo:g}, {hi:g}] "
+              f"({where}, {int(window.sum())} bins)")
+    elif bulk:
+        raise ValueError(f"-bulk {bulk} selects no bin of the joined profile.")
+    else:
         start = int(np.argmin(z))
         reference = float(beta_g[start])
         print(f"  dG referenced to the entry end of the profile, "
-              f"z = {z[start]:.3f} (set to 0)")
+              f"z = {z[start]:.3f} (set to 0): no lm1/lA on the first "
+              "stage's header line to place a bulk window. Pass -bulk if "
+              "that one bin is noisy.")
     beta_g = beta_g - reference
 
     # A constant D needs nothing from the diffusion profile: not the file, not
@@ -1582,22 +1703,18 @@ def permeation_process(
         runav_perm_file_path = os.path.join(entry_dir, wham_subdir, "runav_permeability_units.txt")
         if not os.path.isfile(runav_perm_file_path):
             raise FileNotFoundError(f"Permeability data file not found.\n{runav_perm_file_path}")
-        # calculate_p_transit is the three-state (A, membrane, B) Markov
-        # expression, so it needs exactly three stages; with fewer, indexing
-        # pcrosses[2] raised IndexError instead of saying what was missing.
-        if len(pcrosses) < 3:
-            raise ValueError(
-                f"The RETIS permeability needs three stages (A, membrane, B) "
-                f"to form P_transit, but {len(pcrosses)} crossing "
-                "probabilit(ies) were read. Pass all three run directories to "
-                "-runs, or use -fe to report the resistance model alone."
-            )
         prefactor, xi, tau_ref = read_perm_data(runav_perm_file_path)
-        P_transit = calculate_p_transit(pcrosses[0], pcrosses[1], pcrosses[2])
+        P_transit = transit_probability(pcrosses, backs)
         permeability_retis = permeability_from_retis(prefactor, P_transit)
         print(f"  RETIS prefactor {prefactor:.6g} cm/s "
               f"(xi = {xi:.4g}, tau_ref = {tau_ref:.4g} s) from "
               f"{os.path.basename(runav_perm_file_path)}")
+        print(f"  P_transit {P_transit:.6g} from the stage crossing "
+              f"probabilities {', '.join(f'{p:.4g}' for p in pcrosses)}"
+              + (f" and backward {', '.join(f'{p:.4g}' for p in backs)}"
+                 if backs else "")
+              + (", treating the stage interfaces as Markovian milestones"
+                 if len(pcrosses) > 1 else ""))
 
     Path(out_dir).mkdir(parents=True, exist_ok=True)
     cumulative = _plot(z, dg, d_z, resistance,
@@ -1642,7 +1759,7 @@ def permeation_process(
           f"(dG = {dg[peak]:.3f} {energy_unit}, D = {d_z[peak]:.4g} A^2/ps)")
     top = int(np.argmax(dg))
     print(f"Free-energy barrier   = {dg[top]:.3f} {energy_unit} at "
-          f"z = {z[top]:.3f}, above the entry end")
+          f"z = {z[top]:.3f}, above the bulk reference")
     print(f"Half the total resistance accumulates within ~{abs(span):.2f} A "
           f"of z = {z[half]:.3f}")
     if n_stages == 1:
