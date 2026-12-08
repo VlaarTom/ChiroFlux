@@ -726,3 +726,18 @@ class TestDepthBinnedDeformationAndWater:
         # finite in every frame, unlike a radial bin no phosphate falls in)
         wtot = water_z_d[[c for c in water_z_d.columns if c.endswith("_wtot")]]
         np.testing.assert_allclose(wtot.sum(axis=0), 20.0)
+
+
+def test_hbond_survives_a_donor_and_hydrogen_split_by_the_box():
+    """cv_generation.count_hbonds: an N-H bond wrapped across a box face is
+    still an N-H bond, so the H-D-A angle must not see the box length."""
+    from chiroflux import cv_generation as gen
+
+    gen._require_mdanalysis()
+    box6 = np.array([7.0, 7.0, 8.0, 90.0, 90.0, 90.0])   # nm, like the real boxes
+    d = np.array([6.98, 3.0, 4.0])                       # donor just inside +x
+    h_whole = d + np.array([0.1, 0.0, 0.0])              # H 0.1 nm further along +x,
+    h_split = h_whole % box6[:3]                         # stored wrapped to x = 0.08
+    acc = np.array([[(d[0] + 0.28) % box6[0], 3.0, 4.0]])  # 0.28 nm along D->H
+    assert gen.count_hbonds(h_whole, d, acc, box6, 0.35) == 1
+    assert gen.count_hbonds(h_split, d, acc, box6, 0.35) == 1
