@@ -22,6 +22,7 @@ from chiroflux.membrane_spatial import (
     fit_diffusion_intercept,
     lag_column,
     parse_lag_selection,
+    permeant_depth,
     slab_binned_msd,
 )
 
@@ -288,6 +289,70 @@ class TestLateralPBC:
             np.full(5, 1.0)
         )
         assert np.max(np.sum(np.diff(naive_out, axis=0) ** 2, axis=1)) > 100.0
+
+
+class TestPermeantDepth:
+    """The depth axis D(z) is binned on: membrane_z - permeant_z.
+
+    It used to be a plain mean of the permeant's wrapped heavy-atom z. In a
+    bulk-water frame at the box edge, one atom wrapped to the other side moved
+    that mean by L/n_atoms: 9.5 A for proline's 8 heavy atoms in a 76 A box.
+    A jump that size inside the slab range is a 90 A^2 'step' in the MSD, and
+    it put the bumps at +-25 A into L's D(z).
+    """
+
+    BOX = np.array([60.0, 60.0, 76.0])
+    MEMBRANE = np.array([[30.0, 30.0, 26.0], [30.0, 30.0, 46.0]])  # centre 36
+
+    @staticmethod
+    def _permeant(z_first):
+        """Eight atoms 0.5 A apart along z, the first at z_first, wrapped."""
+        z = (z_first + 0.5 * np.arange(8)) % 76.0
+        return np.column_stack([np.full(8, 10.0), np.full(8, 10.0), z])
+
+    def test_a_whole_permeant_is_unchanged(self):
+        perm = self._permeant(20.0)
+        expected = 36.0 - perm[:, 2].mean()
+        assert permeant_depth(self.MEMBRANE, perm, self.BOX) == pytest.approx(
+            expected)
+
+    def test_a_permeant_split_across_the_box_edge_keeps_its_depth(self):
+        # Atoms at z = 75.5 (wrapped from -0.5) up to 3.0: centre z = 1.25.
+        perm = self._permeant(75.5)
+        assert permeant_depth(self.MEMBRANE, perm, self.BOX) == pytest.approx(
+            34.75)
+        # The plain mean is dragged a whole L/8 towards the far edge.
+        assert 36.0 - perm[:, 2].mean() == pytest.approx(34.75 - 76.0 / 8)
+
+    def test_crossing_the_box_edge_is_smooth(self):
+        """A permeant stepping 0.25 A per frame past z = 0 never jumps."""
+        # Down to a centre at z = -1, a depth of 37 A: short of the L/2 = 38 A
+        # where the two images are equally near.
+        frames = [self._permeant(z) for z in np.arange(2.0, -3.0, -0.25)]
+        depth = np.array([permeant_depth(self.MEMBRANE, f, self.BOX)
+                          for f in frames])
+        assert np.diff(depth) == pytest.approx(np.full(depth.size - 1, 0.25))
+        naive = np.array([36.0 - f[:, 2].mean() for f in frames])
+        assert np.max(np.abs(np.diff(naive))) == pytest.approx(76.0 / 8 - 0.25)
+
+    def test_the_depth_does_not_depend_on_which_side_the_anchor_is(self):
+        """The whole centroid follows its first atom and is not re-wrapped.
+
+        With the wrapped atom first it lands at z = 77.25, a box length above
+        the real 1.25. The min-image on the depth puts both on the near side.
+        """
+        perm = self._permeant(75.5)
+        anchored_high = permeant_depth(self.MEMBRANE, perm, self.BOX)
+        anchored_low = permeant_depth(self.MEMBRANE, perm[::-1], self.BOX)
+        assert anchored_high == pytest.approx(anchored_low)
+        assert -38.0 < anchored_high <= 38.0
+
+    def test_other_axes_are_supported(self):
+        perm = self._permeant(75.5)[:, [2, 1, 0]]
+        membrane = self.MEMBRANE[:, [2, 1, 0]]
+        box = self.BOX[[2, 1, 0]]
+        assert permeant_depth(membrane, perm, box, axis=0) == pytest.approx(
+            34.75)
 
 
 def caged_walk(n, d, sigma2, dt, rng):
