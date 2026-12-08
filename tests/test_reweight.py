@@ -165,7 +165,7 @@ def test_shap_enantiomer_passes_the_requested_weights(tmp_path, monkeypatch, rew
     with pytest.raises(_Captured):
         shap_analysis_ld.shap_enantiomer(
             dir_l=str(dir_l), dir_d=str(dir_d), nskip=0, n_splits=2,
-            models="logreg", reweight=reweight,
+            models="logreg", reweight=reweight, block=1,
         )
     # one row per (path, interface), L then D
     per_path = wham if reweight else np.ones_like(wham)
