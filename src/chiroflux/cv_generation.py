@@ -1371,8 +1371,13 @@ def count_atoms_within(orp_pos, target_pos, box6, radius):
 def _hbond_angle_deg(h_pos, d_pos, a_pos, box3):
     """Hydrogen-Donor-Acceptor angle (degrees) for one donor/H and several
     candidate acceptors, orthorhombic minimum image (consistent with the rest
-    of this file's PBC handling)."""
+    of this file's PBC handling).
+
+    The D->H bond is minimum-imaged too: the xtc frames are not made whole,
+    so a donor and its hydrogen can sit on opposite faces of the box, and the
+    raw difference then points across the box instead of along the bond."""
     v1 = h_pos - d_pos
+    v1 = v1 - box3 * np.round(v1 / box3)
     v1 = v1 / np.linalg.norm(v1)
     v2 = a_pos - d_pos[None, :]
     v2 = v2 - box3 * np.round(v2 / box3)
