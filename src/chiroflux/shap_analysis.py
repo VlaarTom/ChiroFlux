@@ -47,6 +47,7 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 
 from . import panels
+from .crossings import load_crossings, report_chiral_coverage
 from .cvs import _apply_angle_transforms, _apply_z_corrections
 from .pathdata import (
     _check_overwrite,
@@ -474,6 +475,7 @@ def _model_shap_kfold(
     n_search_iter=20,
     shap_device="auto",
     svm_device="auto",
+    explain=True,
 ):
     """Stratified k-fold CV with SHAP explanation, supporting three model types.
 
@@ -510,6 +512,9 @@ def _model_shap_kfold(
     random_state  : seed for the fold splitter and the model.
     optimize      : whether to run hyperparameter search before the main k-fold loop.
     n_search_iter : number of random hyperparameter configurations to evaluate when optimize is set.
+    explain       : False skips SHAP / permutation importance (the costly part)
+                    and the ranking printout, for runs whose AUC alone is wanted;
+                    shap_values is then None and mean_abs_shap all NaN.
 
     Returns
     -------
@@ -651,6 +656,8 @@ def _model_shap_kfold(
             fpr, tpr, _ = roc_curve(y_f[test_idx], score)
             fold_roc.append((fpr, tpr, float(fold_auc[fold])))
 
+        if not explain:
+            continue
         if model_type == "svm":
             try:
                 with _single_threaded_workers():
@@ -680,7 +687,10 @@ def _model_shap_kfold(
                 continue
             shap_values_f[test_idx] = sv
 
-    if model_type == "svm":
+    if not explain:
+        mean_abs_shap = np.full(X_f.shape[1], np.nan)
+        shap_values = None
+    elif model_type == "svm":
         if perm_importances:
             mean_abs_shap = np.mean(perm_importances, axis=0)
         else:
@@ -693,15 +703,15 @@ def _model_shap_kfold(
         shap_values[finite] = shap_values_f
         score_label = "mean |SHAP|"
 
-    order = np.argsort(mean_abs_shap)[::-1]
-
     print(
         f"{n_splits}-fold CV ROC AUC: "
         f"{np.nanmean(fold_auc):.3f} +/- {np.nanstd(fold_auc):.3f}"
     )
-    print(f"{'rank':>4}  {'CV':<25}  {score_label:>26}")
-    for rank, idx in enumerate(order, 1):
-        print(f"{rank:>4}  {feature_names[idx]:<25}  {mean_abs_shap[idx]:26.4f}")
+    if explain:
+        order = np.argsort(mean_abs_shap)[::-1]
+        print(f"{'rank':>4}  {'CV':<25}  {score_label:>26}")
+        for rank, idx in enumerate(order, 1):
+            print(f"{rank:>4}  {feature_names[idx]:<25}  {mean_abs_shap[idx]:26.4f}")
 
     if model_type == "svm":
         oof_proba_f = _platt_calibrate_oof(
@@ -836,6 +846,7 @@ def shap_ml(
     toml: Annotated[str, typer.Option("-toml", help="The .toml file", rich_help_panel=panels.INPUT)] = "infretis.toml",
     data: Annotated[str, typer.Option("-data", help="The infretis_data.txt file", rich_help_panel=panels.INPUT)] = "infretis_data.txt",
     cv_dir: Annotated[str, typer.Option("-cv-dir", help="Path data folder with CV values in .txt files", rich_help_panel=panels.INPUT)] = "ML",
+    crossings: Annotated[Optional[str], typer.Option("-crossings", help="Crossing table written by prepare-crossings, read instead of -cv-dir: the same values, without parsing every CV file, plus any CX_ columns from the chiral-extract cache", rich_help_panel=panels.INPUT)] = None,
     op_col: Annotated[str, typer.Option("-op-col", help="Order-parameter column name", rich_help_panel=panels.INPUT)] = "OP_Lamb",
 
     # ── Dataset construction ──────────────────────────────────────────────
@@ -932,14 +943,23 @@ def shap_ml(
     # Split once: both the column discovery and the z-correction need the
     # substrings as a list, not as the raw comma-separated string.
     exclude_list = exclude.split(",") if exclude else None
-    cv_array, cv_names, _ = _extract_cv_crossings(
-        cv_dir=cv_dir,
-        pnr_expected=pnr,
-        subgrid=interfaces,
-        op_col=op_col,
-        cv_cols=cv_cols.split(",") if cv_cols else None,
-        exclude=exclude_list,
-    )
+    if crossings:
+        cv_array, cv_names, labels, is_plus, info = load_crossings(
+            crossings, pnr, interfaces, op_col,
+            cv_cols=cv_cols.split(",") if cv_cols else None,
+            exclude=exclude_list,
+        )
+        report_chiral_coverage(info, path_weights, is_plus)
+    else:
+        cv_array, cv_names, _ = _extract_cv_crossings(
+            cv_dir=cv_dir,
+            pnr_expected=pnr,
+            subgrid=interfaces,
+            op_col=op_col,
+            cv_cols=cv_cols.split(",") if cv_cols else None,
+            exclude=exclude_list,
+        )
+        labels, is_plus = _extract_path_metadata(cv_dir, pnr)
     cv_array, cv_names = _apply_angle_transforms(
         cv_array, cv_names,
         cos_cols=angle_cols.split(",") if angle_cols else None,
@@ -952,7 +972,6 @@ def shap_ml(
         z_ref="z_Memb",
         drop_ref=drop_z_ref,
     )
-    labels, is_plus = _extract_path_metadata(cv_dir, pnr)
 
     cv_array, labels, path_weights = (
         cv_array[is_plus], labels[is_plus], path_weights[is_plus]
