@@ -19,8 +19,10 @@ import pytest
 
 from chiroflux.permeation_process import (
     ANGSTROM_PER_PS_TO_CM_PER_S,
+    BULK_MARGIN,
     GAS_CONSTANT_KJ,
     Stage,
+    bulk_window,
     combine_stage_diffusion,
     combine_stage_histograms,
     find_cv_files,
@@ -41,6 +43,7 @@ from chiroflux.permeation_process import (
     stitch_runs,
     stitch_stage_histograms,
     temperature_from_runs,
+    transit_probability,
     write_stitching,
 )
 
@@ -1012,3 +1015,148 @@ class TestTemperatureFromRuns:
     def test_no_toml_means_none(self, tmp_path):
         (tmp_path / "empty").mkdir()
         assert temperature_from_runs([str(tmp_path / "empty")]) is None
+
+
+def _reach_hi_first(right, start, lo, hi):
+    """P(a nearest-neighbour walk at `start` reaches site `hi` before `lo`).
+
+    `right[x]` is the probability of hopping from x to x+1; the rest hops to
+    x-1. Solved exactly, so it can stand in for path sampling on a lattice.
+    """
+    n = hi - lo + 1
+    a, rhs = np.eye(n), np.zeros(n)
+    rhs[-1] = 1.0
+    for x in range(lo + 1, hi):
+        i = x - lo
+        a[i, i + 1] = -right[x]
+        a[i, i - 1] = -(1.0 - right[x])
+    return np.linalg.solve(a, rhs)[start - lo]
+
+
+def _lattice_stages(right, milestones):
+    """Stage probabilities of a lattice walk, defined as RETIS defines them.
+
+    Interface k sits between sites m_k and m_k + 1, so crossing it forwards
+    puts the walker on m_k + 1 and crossing it backwards on m_k. A stage's
+    total crossing probability starts on m_k + 1 and asks for m_{k+1} + 1
+    before m_k. The backward one starts on m_{k+1} and asks for m_k before
+    m_{k+1} + 1. The whole membrane starts on m_0 + 1 and asks for m_N + 1
+    before m_0.
+    """
+    m = list(milestones)
+    forward = [_reach_hi_first(right, a + 1, a, b + 1)
+               for a, b in zip(m, m[1:])]
+    backward = [1.0 - _reach_hi_first(right, b, a, b + 1)
+                for a, b in zip(m[:-2], m[1:-1])]
+    whole = _reach_hi_first(right, m[0] + 1, m[0], m[-1] + 1)
+    return forward, backward, whole
+
+
+class TestTransitProbability:
+    """The whole membrane's crossing probability from the staged runs.
+
+    On a nearest-neighbour lattice walk the stage interfaces are exactly
+    Markovian: a crossing always leaves the walker on the same site. So the
+    stage probabilities must reproduce the whole membrane's crossing
+    probability to machine precision. The product of the stage
+    probabilities, the formula this replaced, does not come close.
+    """
+
+    # wham_1000 totals of the L-proline entry, internal and escape runs.
+    P_A, P_M, P_B = 3.123329928437825e-3, 3.846340435421199e-6, 2.82735112540977e-4
+
+    @pytest.mark.parametrize("milestones", [
+        (2, 12, 27, 37),          # entry / internal / escape
+        (2, 8, 17, 26, 35),       # four stages
+        (3, 20),                  # a single stage spanning it all
+    ])
+    def test_it_is_exact_for_a_lattice_walk(self, milestones):
+        rng = np.random.default_rng(7)
+        sites = np.arange(40)
+        # A barrier in the middle, with noise so nothing is symmetric.
+        slope = np.where(sites < 20, 0.38, 0.62)
+        right = np.clip(slope + rng.uniform(-0.05, 0.05, sites.size),
+                        0.05, 0.95)
+        forward, backward, whole = _lattice_stages(right, milestones)
+        assert transit_probability(forward, backward) == pytest.approx(
+            whole, rel=1e-10)
+        if len(forward) > 1:
+            # The product of the stage probabilities is not the answer.
+            assert np.prod(forward) < 0.5 * whole
+
+    def test_the_symmetric_three_stage_closed_form(self):
+        p_a, p_m, p_b = self.P_A, self.P_M, self.P_B
+        got = transit_probability([p_a, p_m, p_b], [p_b, p_m])
+        assert got == pytest.approx(p_a * p_m / (p_b + 2 * p_m * (1 - p_b)),
+                                    rel=1e-12)
+        assert got == pytest.approx(4.137e-5, rel=1e-3)
+
+    def test_no_barrier_past_the_entry_costs_nothing(self):
+        """With P_M = P_B = 1 the old formula divided by zero."""
+        assert transit_probability([0.01, 1.0, 1.0], [1.0, 1.0]) == \
+            pytest.approx(0.01)
+
+    def test_one_stage_is_its_own_crossing_probability(self):
+        assert transit_probability([0.3], []) == pytest.approx(0.3)
+
+    def test_one_backward_probability_per_junction_is_required(self):
+        with pytest.raises(ValueError, match="one per junction"):
+            transit_probability([0.1, 0.2, 0.3], [0.3])
+
+    @pytest.mark.parametrize("bad", [0.0, -0.1, 1.5])
+    def test_an_impossible_probability_is_refused(self, bad):
+        with pytest.raises(ValueError, match="not in"):
+            transit_probability([0.1, bad], [0.2])
+
+
+class TestBulkReference:
+    """dG is zero on average over the entry stage's bulk, not at one bin.
+
+    The edge bin next to lm1 is depleted, because the [0-] paths end where
+    they cross lm1. On the proline runs it alone sat +0.8 (L) and -1.3 (D)
+    kJ/mol off the plateau, which moved the barrier by up to 1.3 kJ/mol.
+    """
+
+    def test_the_window_is_the_trimmed_zero_minus_region(self):
+        assert bulk_window(-35.0, -25.0) == pytest.approx(
+            (-35.0 + BULK_MARGIN, -25.0 - BULK_MARGIN))
+
+    @pytest.mark.parametrize("lm1, la", [(np.nan, -25.0), (None, -25.0),
+                                         (-35.0, -34.0)])
+    def test_no_usable_window_gives_none(self, lm1, la):
+        assert bulk_window(lm1, la) is None
+
+    def test_the_stage_reads_lm1_from_its_header(self, tmp_path):
+        run = _write_wham(tmp_path, "entry", -5.0, 0.0, 0.1, 10,
+                          np.ones(40))
+        assert load_stage(str(run)).lam_m1 == pytest.approx(-35.0)
+
+    def _cli(self, tmp_path, extra=()):
+        from typer.testing import CliRunner
+        from chiroflux.cli import app
+        z = np.arange(-20.0, 20.25, 0.25)
+        g = 0.7 + 6.0 * np.exp(-(z / 3.0) ** 2)
+        g[0] += 1.0                       # the depleted bin next to lm1
+        fe = tmp_path / "fe.txt"
+        np.savetxt(fe, np.column_stack([z, g]),
+                   header="lm1=-20.0, lA=-12.0, lB=-5.0")
+        out = tmp_path / "out"
+        result = CliRunner().invoke(app, [
+            "permeation", "-fe", str(fe), "-d-constant", "0.2",
+            "-out-dir", str(out), "-O", *extra])
+        assert result.exit_code == 0, result.output
+        table = np.genfromtxt(out / "permeation_profile.csv", delimiter=",",
+                              names=True)
+        return result.output, table["z"], table["dG_kT"]
+
+    def test_by_default_the_mean_over_the_bulk_window_is_zero(self, tmp_path):
+        output, z, dg = self._cli(tmp_path)
+        window = (z >= -18.0) & (z <= -14.0)
+        assert dg[window].mean() == pytest.approx(0.0, abs=1e-6)
+        assert dg[0] == pytest.approx(1.0, abs=1e-6)
+        assert "entry stage's bulk" in output
+
+    def test_an_explicit_window_overrides_it(self, tmp_path):
+        _, z, dg = self._cli(tmp_path, ["-bulk=-19.5,-19"])
+        window = (z >= -19.5) & (z <= -19.0)
+        assert dg[window].mean() == pytest.approx(0.0, abs=1e-6)
