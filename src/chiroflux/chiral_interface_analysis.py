@@ -576,7 +576,7 @@ CACHE_VERSION = 5
 #: Every cache chunk ends in this; anything else in a cache folder is ignored.
 CHUNK_SUFFIX = ".chiral.npz"
 #: Cache folder inside each run directory, unless one is given explicitly.
-DEFAULT_CACHE = "chiral_cache"
+DEFAULT_CACHE = "analysis/chiral_cache"
 
 
 def _read_xtc(xtc, n_atoms):
@@ -1491,10 +1491,13 @@ HIST_OBS = (
 HIST_OFFSETS = np.r_[0, np.cumsum([len(e) - 1 for _, e, _ in HIST_OBS])].astype(int)
 HIST_NBINS = int(HIST_OFFSETS[-1])
 #: Depth windows (|OP|, OP units) of the 1D histograms: the depth bins whose
-#: centres fall inside a window are pooled.  12.5-15 is the molecular-axis
-#: result on its own.
-HIST_WINDOWS = ((0.0, 5.0), (5.0, 10.0), (10.0, 12.5), (12.5, 15.0), (15.0, 17.5),
-                (17.5, 20.0), (20.0, 25.0)) #,(25.0, 30.0))  # [0-] paths are currently not in included
+#: centres fall inside a window are pooled.  One window per 2.5 A depth bin
+#: of the default grid, so each 1D curve is one 2D row: pooling rows weights
+#: each by its share of the window's frame weight, and where that share
+#: differs between L and D (a free-energy slope across the window) an L - D
+#: difference could be depth, not orientation.  12.5-15 is the molecular-axis
+#: result on its own.  Up to 25: the [0-] paths are currently not included.
+HIST_WINDOWS = tuple((a, a + 2.5) for a in np.arange(0.0, 25.0, 2.5))
 # The -hist-max-depth sets the inclusion of certain frames for the 2D histograms.
 
 
@@ -2331,11 +2334,22 @@ def histograms(eL, eD, grid, min_frames=200, **boot):
     tested.  Only depth bins below grid.hist_max_depth are covered (the 2D
     rows beyond it are NaN; windows are cut there).
 
+    A window that pools several depth rows is their average weighted by each
+    row's share of the window's frame weight (not equal, not by raw frame
+    count): saved as wL_/wD_<name>_1d (window x depth bin, rows sum to 1).
+
     Returns (table of the 1D comparison, dict of arrays for histograms.npz).
     """
     wlab, M = _hist_windows(grid)
     nz, nw = grid.n_depth, len(wlab)
     layout = _hist_layout()
+    # Point-estimate frame weight per depth row, to report the pooling shares.
+    totL, totD = (np.asarray(e.agg(keys=("hist",))["hist"], float) for e in (eL, eD))
+
+    def shares(tot):
+        w = M * tot[None, :]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return w / w.sum(axis=1, keepdims=True)
 
     def norm(h):
         with np.errstate(invalid="ignore", divide="ignore"):
@@ -2378,6 +2392,8 @@ def histograms(eL, eD, grid, min_frames=200, **boot):
                 f"Lse_{name}_1d": np.nanstd(rL1, axis=0), f"Dse_{name}_1d": np.nanstd(rD1, axis=0),
                 f"nL_{name}_2d": cL[obs_index[name]], f"nD_{name}_2d": cD[obs_index[name]],
                 f"nL_{name}_1d": M @ cL[obs_index[name]], f"nD_{name}_1d": M @ cD[obs_index[name]],
+                f"wL_{name}_1d": shares(totL[:, sl].sum(axis=1)),
+                f"wD_{name}_1d": shares(totD[:, sl].sum(axis=1)),
             })
             start += n2 + n1
             flip = (lambda x: x[..., ::-1]) if mirror else (lambda x: x)
