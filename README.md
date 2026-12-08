@@ -128,6 +128,7 @@ the others are built on.
 | [`chiral_interface_analysis`](#chiral_interface_analysis) | `chiral-extract`, `chiral-merge-cache`, `chiral-compare` | L vs D at the lipid stereocentres: per-frame contact features cached from the trajectories, then compared by depth. |
 | [`chiral_plot`](#chiral_plot) | `chiral-plot` | Redraws the figures of a `chiral-compare` result from its tables. |
 | [`cli`](#cli) | `chiroflux` | The command-line entry point; loads each command's module lazily. |
+| [`crossings`](#crossings) | `prepare-crossings` | Keeps the frames the SHAP commands use, once, optionally with the `chiral-extract` features added; read with `-crossings`. |
 | [`cv_compare`](#cv_compare) | `cv-compare` | Every per-path CV compared between two simulations, or reactive vs unreactive paths, along the order parameter. |
 | [`cv_generation`](#cv_generation) | `generate-cvs` | Computes the per-frame CVs from the MD trajectories into per-path `.txt` files. |
 | [`cv_histograms`](#cv_histograms) | `histograms` | Weighted CV histograms, statistics and 2D maps over a path ensemble. |
@@ -149,7 +150,7 @@ the others are built on.
 | [`sasa`](#sasa) | `sasa` | Weighted solvent-accessible surface area profile across the membrane. |
 | [`sasa_compare`](#sasa_compare) | `sasa-compare` | Compares two SASA profiles with a bootstrapped difference. |
 | [`shap_analysis`](#shap_analysis) | `shap-ml` | WHAM-weighted classifiers per interface, explained with SHAP: which CVs decide reactivity. |
-| [`shap_analysis_ld`](#shap_analysis_ld) | `shap-enantiomer` | The same, with *which simulation* a path came from as the label. |
+| [`shap_analysis_ld`](#shap_analysis_ld) | `shap-enantiomer` | The same, with *which simulation* a row came from as the label, on crossings or on frames per depth window, beside drift and run-level controls. |
 | [`statistical_analysis`](#statistical_analysis) | `statistics` | Model-free weighted effect sizes per interface. |
 | [`train_deeptda`](#train_deeptda) | `train-deeptda` | Trains a 2-state DeepTDA CV on a `prepare-deeptda-data` dataset. |
 
@@ -267,6 +268,100 @@ command runs: the full analysis stack (shap, scikit-learn, lightgbm, pandas,
 matplotlib) costs a couple of seconds to import, and `chiroflux --help` imports
 nothing beyond typer. The short help strings are therefore kept in `cli.py`
 rather than read from the functions.
+
+### `crossings`
+
+**Command:** `prepare-crossings`
+
+Prepares what [`shap-ml`](#shap_analysis) and
+[`shap-enantiomer`](#shap_analysis_ld) read from a stage, once. Optionally
+it adds the [`chiral-extract`](#chiral_interface_analysis) features of the same
+frames as extra CVs.
+
+Both SHAP commands use a path's CVs only at the first frame where the order
+parameter reaches each interface. That frame is always one where the order
+parameter sets a new maximum along the path, so `prepare-crossings` keeps only
+those frames:
+
+- They contain the first crossing of **any** interface grid: the run's own
+  interfaces, and the common L/D grid that `shap-enantiomer` builds.
+- They are about 2% of the rows: L entry keeps 344 500 of 18.4 million.
+- The SHAP commands then get the same values as from the CV files, without
+  parsing every file on every run.
+
+```bash
+chiroflux prepare-crossings -cv-dir ML_mda -cache-dir chiral_cache -workers 12 \
+                            -out crossings.npz
+chiroflux shap-ml -toml infretis.toml -data infretis_data.txt -crossings crossings.npz
+chiroflux shap-enantiomer -dir-l L/stage -dir-d D/stage \
+                          -crossings-l crossings.npz -crossings-d crossings.npz
+```
+
+L entry (27 GB of CV files) takes about a minute with 12 workers. The table is
+264 MB.
+
+#### The chiral-extract columns
+
+With `-cache-dir`, the cache of the **same** stage is joined in:
+
+- Each cached column is added as `CX_<column>`.
+- Each donor's H-bond partner becomes 0/1 columns `CX_hb_<donor>_<class>`.
+  - Donor `NH` is the ring N–H.
+  - `XH` is the second donor: the COOH O–H, or the amide N–H of `pro_yne`.
+  - All zero means no H-bond.
+- `CX_bidentate` is 1 when both donors are H-bonded to one lipid.
+- The bulk histograms are left out.
+
+Any cache version is read, because every chunk names its own columns.
+
+The cache holds every phase point of `traj.txt`, while `generate-cvs` may
+delete the first and/or last. Line 3 of each CV file records how many phase
+points there were and which were deleted, and the join uses it:
+
+- CV-file row *i* is cache row *i* + 1 if the first was deleted, else row *i*.
+- The cache must hold exactly that many rows.
+
+A path gets NaN in every `CX_` column, and so drops out of SHAP, when:
+
+- it is not in the cache,
+- its row counts disagree,
+- its line 3 predates the frame-mapping fix,
+- or, with `-load-dir`, its `traj.txt` no longer matches the cache entry. A
+  missing `traj.txt` is counted but kept.
+
+`prepare-crossings` prints these counts. It also prints r(`CX_z`, OP): near
++1 for a run that entered from −z, near −1 for one that entered from +z.
+
+The SHAP commands then print how much plus-path WHAM weight still has the `CX_`
+columns. `-exclude CX_` leaves them out.
+
+**Using the `CX_` columns in SHAP:**
+
+- **Raw contacted-lipid columns.** `CX_pose_*`, `CX_axis_l*`, `CX_chi_l*`,
+  `CX_glyc_*`, `CX_co1_n`/`CX_co2_n` and `CX_ltor_*` describe the *nearest*
+  lipid stereocentre at any distance. `chiral-compare` uses them only within
+  0.7 nm of it. Here they are raw, so read them together with `CX_d_c2`.
+- **Duplicates split importance.** Two copies of one feature share its SHAP
+  importance, so exclude one of each pair:
+  - `CX_conf_r_nh_o` is `PRO_rHB_NH_O`; `CX_conf_r_xh_n` is `PRO_rHB_OH_N`
+  - `CX_d_c2` is the smallest `PRO_rMin_*_C2_*`
+  - `CX_conf_chi1`, `CX_conf_tau_nh` and `CX_conf_tau_co` are `PRO_dih_chi1`,
+    `PRO_dih_NH` and `PRO_dih_OH` with D's sign reversed.
+- **Corrections in `shap-enantiomer`.** The table below assumes L and D entered
+  from opposite faces, as in the PRO runs.
+
+| `CX_` columns | what they are | correction |
+| --- | --- | --- |
+| `CX_conf_*` | torsions already stored with D's sign reversed | none; **not** `-mirror-*` |
+| `CX_cos_chi_n` | permeant pseudovector against the leaflet normal: D = −L by construction | `-mirror-d` |
+| `CX_chi_l*` | the same pseudovector in the contacted lipid's frame; inherits part of that sign (`chiral-compare` treats `chi_lz` as D ≈ −L) | `-mirror-d`, or exclude |
+| `CX_z` | stereocentre depth, signed along lab z | `-mirror-d` (×−1; `-flip` would give 180 − z) |
+| `CX_cos_axis_n`, `CX_co*_n` | already folded onto each leaflet's outward normal | none |
+| `CX_pose_*`, `CX_axis_l*`, `CX_glyc_*`, `CX_ltor_*`, counts, `CX_hb_*` | lipid-frame vectors, lipid torsions, true scalars | none |
+
+The torsions are in degrees. `-angle-cols` folds them to a cosine, which loses
+the sign: endo/exo for `CX_conf_chi1`, g+/g− for the lipid torsions. The tree
+models can use the raw degrees.
 
 ### `cv_compare`
 
@@ -704,7 +799,13 @@ with `tau` set by `-lag-frames` (default 1 frame). The axis is
 — the same coordinate as the order parameter, which is why `permeation` needs
 no conversion. `-slab-range` fixes the grid (default `-40,40`) and should stay
 fixed: the per-path CSVs are pooled bin by bin, so every path has to be on the
-same grid.
+same grid. The permeant's z is its whole-molecule centroid, and the depth is
+min-imaged along the normal (`permeant_depth`). Before 2026-12 it was a plain
+mean of the wrapped atoms. In a frame where the permeant straddles the box
+edge, one wrapped atom then moved the depth by `L/n_atoms`: 9.5 A for
+proline. Those jumps put spurious D(z) bumps at ±25 A. Rerun any path that
+reaches the box edge with `-O`; the file version is unchanged, so the fix does
+not mark existing path files stale.
 
 **Why it is binned by the starting position.** An earlier version cut each path
 into *sojourns* — runs of consecutive frames in one slab — and fitted D to
@@ -886,6 +987,39 @@ underestimates 1/P and so **overestimates** P - the command says so.
 `-fe` remains for a free-energy profile you already have; staged profiles given
 that way need their crossing probabilities with `-pcross`, which shifts them by
 `-sum ln(P_tot,j)` and warns if they are missing. Prefer `-runs`.
+
+**dG is zero over the entry stage's bulk, not at one bin.** The default
+reference is the mean over `[lm1 + 2, lA - 2]`, read from the entry stage's
+wham header line. That is its `[0-]` region, trimmed 2 A at each end. The bin
+next to `lm1` is depleted, because the `[0-]` paths end there. On the proline
+runs that one bin sat +0.8 (L) and −1.3 (D) kJ/mol off the plateau. Using it
+as the reference made the barriers 9.7 and 13.1 kJ/mol instead of 10.5 and
+11.8. `-bulk=lo,hi` sets the window by hand.
+
+**`P_retis` is the RETIS number beside it.** With `-runs`, the command also
+prints the entry run's `permeability_factor` (from
+`runav_permeability_units.txt`) times the crossing probability of the whole
+membrane. `transit_probability` builds that probability from the stages. It
+treats the stage interfaces as Markovian milestones and lets the permeant
+make any number of attempts at each one. For entry (`P_A`), internal (`P_M`)
+and escape (`P_B`) stages in a symmetric bilayer it closes to
+
+    P_transit = P_A * P_M / (P_B + 2 * P_M * (1 - P_B))
+
+This is Eq. 6 of Vervust et al., Biophys. J. 122, 2960 (2023), SI section D,
+`P_entr k_int / (k_esc + 2 k_int)`, once the fluxes in `k = f P` cancel. They
+cancel here because the internal run's `lA` and the mirrored escape run's
+`lA` are the same interface. In the diffusive limit the formula is the entry,
+internal and escape resistances in series, the same physics as the integral
+above. The product
+`P_A * P_M * P_B`, used before 2026-12, came from putting the crossing
+probabilities straight into the SI's Eq. 5. That equation wants next-state
+probabilities. The product treats each stage as attempted once,
+with every failure going back to bulk. On the proline runs it was
+3.4e-12 against 4.1e-5. If `P_resistance` stays well above `P_retis`, that
+means paths recross after the free-energy maximum. The order parameter alone
+is then not a sufficient reaction coordinate. The gap is 20–40× on the
+proline runs.
 
 ### `plotting`
 
@@ -1109,6 +1243,10 @@ which CVs decide whether a path is reactive. A typical single-simulation run:
 chiroflux shap-ml    -toml infretis.toml -data infretis_data.txt -cv-dir ML
 ```
 
+`-crossings` reads a [`prepare-crossings`](#crossings) table instead of
+`-cv-dir`. It gives the same values without parsing every CV file, plus any
+`CX_` columns from the `chiral-extract` cache.
+
 Accepts [`-no-reweight`](#unweighted-runs-the--no-reweight-flag). The two GPU
 flags below apply to `shap-enantiomer` too; installing their packages is under
 [GPU acceleration](#gpu-acceleration).
@@ -1179,10 +1317,109 @@ folder inside it:
 chiroflux shap-enantiomer          -dir-l /path/to/L/folder/ -dir-d /path/to/D/folder/
 ```
 
+`-crossings-l` and `-crossings-d` name a [`prepare-crossings`](#crossings) table
+inside each folder, read instead of its `ML/`. The `CX_` columns from the
+`chiral-extract` cache need their own symmetry corrections; see
+[The chiral-extract columns](#the-chiral-extract-columns).
+
 The GPU flags of `shap-ml` and [`-no-reweight`](#unweighted-runs-the--no-reweight-flag)
 apply here too. A CV that differs between the two simulations purely by
 convention has to be corrected first, which is what most of its options are
 for.
+
+#### Rows: crossings or frames
+
+`-rows` sets what one row of the dataset is:
+
+| `-rows` | a row is | models | answers |
+| --- | --- | --- | --- |
+| `crossings` (default) | a path's first crossing of an interface, with λ as a feature | one, for all interfaces | do L and D *cross* each interface in different states? (the flux) |
+| `frames` | a frame of a plus path inside a `-slabs` window | one per window, L and D given equal weight | do L and D *sit* differently at the same depth? (the equilibrium distribution) |
+
+For a structural L/D question, `frames` is the right choice. Each window's
+model compares p_L(x | window) with p_D(x | window), the quantity that
+`cv-compare` and `chiral-compare`'s ΔΔG measure, and its log-odds estimate
+ln p_D − ln p_L, a free-energy difference in kT. A crossing is one frame per
+path, while a path that stays in a window samples it many times. `crossings`
+answers a rate question, and that is better asked per enantiomer with
+`shap-ml`.
+
+```bash
+chiroflux shap-enantiomer -dir-l L/infinit_entry -dir-d D/infinit_entry \
+  -rows frames -slabs -16:-13.5,-10.6:-7.7 -models logreg,lgbm   # + the corrections below
+```
+
+- **`-slabs`** takes either edges (`-25,-20,-16,-13.5`, adjacent windows) or
+  windows (`-16:-13.5,-10.6:-7.7`, gaps allowed). The default is one window
+  per pair of consecutive interfaces. Each window must lie between the first
+  and the last interface, because the plus paths sample nothing below
+  λ_A beyond their end points. Choose the windows before looking at the
+  results.
+- **`-stride`** (default 5) keeps every 5th frame. Consecutive frames are
+  nearly identical, so this saves memory at little cost.
+- **`-max-rows`** (default 100 000) caps each simulation and window, drawn at
+  random. Every row keeps its path's WHAM weight, so the cap does not bias
+  the weighted distribution.
+
+The frames are read from the CV files with `-n-jobs` workers, so
+`-crossings-l/-d` do not apply. For scale, on the L entry stage (9569 paths,
+185 CVs) with 16 workers:
+
+- reading takes about 30 s;
+- at stride 5, the windows −25:−20, −20:−16 and −16:−13.5 hold 1.4 M, 1.9 M
+  and 0.3 M frames;
+- before the cap, those frames take 2.7 GB of float32.
+
+Peak memory is about twice that, for one simulation at a time. Raise
+`-stride` if it does not fit.
+
+#### Folds and controls
+
+With one run per enantiomer, a classifier tells *runs* apart. Anything that
+differs between the two runs (equilibration, slow drift, a slightly different
+box) separates them as well as chirality would, and SHAP then ranks those
+columns first. Two settings guard against this:
+
+- **`-block`** (default 250): fold groups are blocks of 250 consecutive path
+  numbers of one simulation, not single paths. Infinity-RETIS paths share
+  only their shooting frame with their parent, so single paths are nearly
+  independent. But area per lipid, thickness and lipid counts drift over
+  hundreds of paths; `cv-compare`'s blocking analysis asks 250–500 paths for
+  them. `-block 1` restores one group per path. A run whose simulations have
+  fewer blocks than `-n-splits` stops with an error.
+- **`-controls`** (on by default): the same pipeline, with AUC only and no
+  SHAP, is fitted to three problems that contain no chirality:
+
+  | control | what it is | AUC above 0.5 means |
+  | --- | --- | --- |
+  | `L_early_vs_late`, `D_early_vs_late` | the first against the second half of one run, split at the median path number on a block edge, same features | drift within that run |
+  | `run_level` | L vs D on the `-run-level` CVs alone (default `Box,Mem_APL,Mem_thick`), which leave the main model | the two runs' membranes differ, whatever the permeant does |
+
+  `-run-level ''` keeps those CVs in the main model and drops that control;
+  `-no-controls` skips all three.
+
+Each model writes `<out>_<model>_<paths>_auc.txt`. Its rows are for every
+interface (crossings, plus `all`) or every window (frames), and for each
+comparison:
+
+- the weighted AUC of the out-of-fold predictions, with a 95% interval from
+  a block bootstrap over the fold groups (`-n-boot`);
+- the per-fold AUCs;
+- the rows and fold groups per class.
+
+The `L_vs_D` rows add three columns:
+
+- `null_max`, the highest control AUC;
+- `excess`, the L vs D AUC minus `null_max`;
+- `clears_nulls`, whether the L vs D lower bound lies above `null_max`.
+
+`auc_controls.png` in the model's plot folder draws the four along the order
+parameter.
+
+Read L vs D only where it clears its nulls. Even then it is a floor, not a
+proof: the halves measure drift within one run, not the spread between
+independent runs. Only a second, independent run of one enantiomer tests
+that. The interval covers the evaluated rows, not refitting the models.
 
 #### Worked example: two simulations entered from opposite leaflets
 
