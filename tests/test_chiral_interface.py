@@ -1021,6 +1021,38 @@ def test_histograms_find_a_shifted_distribution_and_respect_the_mirror_null():
     assert chi["L_minus_D"].abs().max() < raw / 2
 
 
+def test_histogram_windows_are_their_rows_mixed_by_the_saved_shares(monkeypatch):
+    grid, eL = _axis_units(0.6, seed=0)
+    _, eD = _axis_units(0.2, seed=1)
+    # default windows: one depth row each
+    _, arrays = cia.histograms(eL, eD, grid, min_frames=50, n_boot=5, block=3)
+    w = arrays["wL_cos_axis_n_1d"]
+    np.testing.assert_allclose(w.max(axis=1), 1.0)
+    np.testing.assert_allclose(arrays["L_cos_axis_n_1d"],
+                               arrays["L_cos_axis_n_2d"][w.argmax(axis=1)])
+    # pooled windows: the 1D curve is the 2D rows weighted by the shares
+    monkeypatch.setattr(cia, "HIST_WINDOWS", ((0.0, 5.0), (5.0, 20.0)))
+    _, arrays = cia.histograms(eL, eD, grid, min_frames=50, n_boot=5, block=3)
+    for side in "LD":
+        for name in ("cos_axis_n", "pose_z"):          # all frames / contact only
+            s = arrays[f"w{side}_{name}_1d"]
+            np.testing.assert_allclose(s.sum(axis=1), 1.0)
+            assert (np.count_nonzero(s, axis=1) == [2, 6]).all()
+            rows = np.nan_to_num(arrays[f"{side}_{name}_2d"])
+            np.testing.assert_allclose(arrays[f"{side}_{name}_1d"], s @ rows, atol=1e-12)
+
+
+def test_pool_note_names_the_rows_and_their_shares():
+    from chiroflux import chiral_plot
+
+    m = {"depth_edges": np.array([0.0, 2.5, 5.0, 7.5]),
+         "wL_x_1d": np.array([[0.16, 0.84, 0.0], [0.0, 0.0, 1.0]]),
+         "wD_x_1d": np.array([[0.21, 0.79, 0.0], [0.0, 0.0, 1.0]])}
+    assert chiral_plot._pool_note(m, "x", 0) == "rows 0–2.5 / 2.5–5 Å: L 16 / 84%, D 21 / 79%"
+    assert chiral_plot._pool_note(m, "x", 1) == ""
+    assert chiral_plot._pool_note({}, "x", 0) == ""        # older histograms.npz
+
+
 def test_histogram_figures_are_drawn(tmp_path):
     from chiroflux import chiral_plot
 
