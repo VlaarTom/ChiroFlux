@@ -262,7 +262,16 @@ def _discover_columns(cv_dir, pnr_expected, op_col, cv_cols, encoding, exclude=N
             f"Available columns: {all_cols}"
         )
     op_idx = all_cols.index(op_col)
+    cv_cols = _select_cv_columns(all_cols, op_col, cv_cols, exclude)
+    cv_idxs = [all_cols.index(c) for c in cv_cols]
+    return cv_cols, op_idx, cv_idxs
 
+
+def _select_cv_columns(all_cols, op_col, cv_cols, exclude=None):
+    """The CV columns to use out of `all_cols`: `cv_cols` as given (each must
+    be there), else every column but `op_col` that no `exclude` pattern
+    matches.  Shared by the CV files and the crossing tables, so both pick
+    the same columns."""
     if cv_cols is None:
         cv_cols = [
             c for c in all_cols
@@ -277,9 +286,7 @@ def _discover_columns(cv_dir, pnr_expected, op_col, cv_cols, encoding, exclude=N
                 f"Requested CV columns not found in header: {missing_cols}\n"
                 f"Available: {all_cols}"
             )
-
-    cv_idxs = [all_cols.index(c) for c in cv_cols]
-    return cv_cols, op_idx, cv_idxs
+    return cv_cols
 
 def _load_trajectory(fpath, encoding):
     """Load a trajectory file (skip the 4 header lines).
