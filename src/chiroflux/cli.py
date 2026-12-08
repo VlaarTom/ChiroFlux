@@ -83,6 +83,11 @@ _COMMANDS = {
         "sasa_compare",
         "Compare two SASA profiles (e.g. L vs D) with a bootstrapped difference.",
     ),
+    "prepare-crossings": _Command(
+        "crossings",
+        "prepare_crossings",
+        "Crossing table for shap-ml/-enantiomer, optionally with chiral-extract CVs.",
+    ),
     "shap-ml": _Command(
         "shap_analysis",
         "shap_ml",
@@ -91,7 +96,7 @@ _COMMANDS = {
     "shap-enantiomer": _Command(
         "shap_analysis_ld",
         "shap_enantiomer",
-        "Per-interface SHAP importance separating two simulations (e.g. L/D).",
+        "SHAP importance separating two simulations (L/D), beside drift controls.",
     ),
     "statistics": _Command(
         "statistical_analysis",
