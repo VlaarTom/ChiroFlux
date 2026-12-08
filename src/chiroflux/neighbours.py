@@ -294,6 +294,10 @@ def calculate_neighbour_slab_counts(
                  norm_count_3-DOPC, norm_count_3-POPC, norm_count_Mix
     raw_records : list of dict
     """
+    # Imported here rather than at module level: membrane_spatial pulls in
+    # matplotlib, which this module otherwise loads only when it plots.
+    from .membrane_spatial import permeant_depth
+
     axis   = {'x': 0, 'y': 1, 'z': 2}[bilayer_normal.lower()]
     labels = ('3-DOPC', '3-POPC', 'Mix')
 
@@ -353,8 +357,8 @@ def calculate_neighbour_slab_counts(
                 if len(ph) == 0:
                     ph = perm_res.atoms
 
-                membrane_z = membrane.positions[:, axis].mean()
-                perm_z   =  membrane_z - ph.positions[:, axis].mean()
+                perm_z = permeant_depth(membrane.positions, ph.positions,
+                                        u.trajectory.ts.dimensions[:3], axis)
 
                 min_dists = []
                 for res in lipid_res_with_chains:
