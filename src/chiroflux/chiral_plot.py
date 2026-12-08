@@ -1231,6 +1231,22 @@ def _window_title(lab):
     return f"{float(a):g}\u2013{float(b):g} \u00c5"
 
 
+def _pool_note(m, name, w):
+    """'rows 0–2.5 / 2.5–5 Å: L 16 / 84%, D 21 / 79%' for a 1D window that
+    pools several depth rows (each weighted by its share of the window's
+    frame weight); '' for a single row or an older histograms.npz."""
+    if f"wL_{name}_1d" not in m:
+        return ""
+    sL, sD = m[f"wL_{name}_1d"][w], m[f"wD_{name}_1d"][w]
+    rows = np.flatnonzero((np.nan_to_num(sL) > 0) | (np.nan_to_num(sD) > 0))
+    if rows.size < 2:
+        return ""
+    e = m["depth_edges"]
+    pct = lambda s: " / ".join(f"{100 * np.nan_to_num(s[r]):.0f}" for r in rows)
+    span = " / ".join(f"{e[r]:g}–{e[r + 1]:g}" for r in rows)
+    return f"rows {span} Å: L {pct(sL)}%, D {pct(sD)}%"
+
+
 def _hist_curve(ax, x, y, se, sig, color, label, ls="-"):
     """A histogram as a line with its 95% band; filled dots on significant bins."""
     ok = np.isfinite(y)
@@ -1246,7 +1262,9 @@ def plot_hist1d(in_dir):
     """
     histograms.npz: per observable, the distribution of its per-frame values
     in each depth window, L and D with 95% bands (bootstrap, as the profiles),
-    as the fraction of the window's frames in each value bin.  Dots: bins
+    as the fraction of the window's frames in each value bin (the bins sum
+    to 1; frame counts in the titles are unweighted).  A window pooling
+    several depth rows says how its weight splits over them.  Dots: bins
     where L and D differ with q < 0.05.  For cos_chi_n and chi_lz, where D
     would be the mirror image of L without chiral recognition, the dashed
     line is D mirrored (value -> -value) and the dots test L against it.
@@ -1279,8 +1297,9 @@ def plot_hist1d(in_dir):
             else:
                 _hist_curve(ax, x, D, Dse, sig, COL["D"], "D")
             ax.set_ylim(bottom=0)
-            ax.set_title(f"{title}   frames L {int(nL):,}, D {int(nD):,}", loc="left",
-                         fontsize=8.5)
+            note = _pool_note(m, name, w)
+            ax.set_title(f"{title}   frames L {int(nL):,}, D {int(nD):,}"
+                         + (f"\n{note}" if note else ""), loc="left", fontsize=8.5)
         for ax in axes.ravel()[len(wins):]:
             ax.set_visible(False)
         for ax in axes[:, 0]:
