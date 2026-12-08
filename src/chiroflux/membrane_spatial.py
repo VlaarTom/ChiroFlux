@@ -427,6 +427,38 @@ def _whole_centroid(positions, box_lengths):
     return ref + rel.mean(axis=0)
 
 
+def permeant_depth(membrane_positions, permeant_positions, box_lengths,
+                   axis=2):
+    """The permeant's depth, membrane_z - permeant_z, along the normal.
+
+    The permeant's position is its `_whole_centroid`, not a plain mean of its
+    wrapped atoms. In a bulk-water frame next to the box edge, one atom
+    wrapped to the far side drags a plain mean by L/n_atoms: 9.5 A for
+    proline's 8 heavy atoms in a 76 A box. That jump stays inside the
+    membrane's slab range, so nothing flagged it. In the D(z) lag windows it
+    read as a 10-230 A^2/ps displacement and put the bumps at +-25 A into
+    L's diffusion profile.
+
+    The difference is then min-imaged along the normal, because the whole
+    centroid follows its anchor atom and is not wrapped back into the box.
+    That returns the depth to within L/2 of the bilayer centre, which holds
+    the whole physical range as long as the order parameter stays within half
+    a box of it: lm1 = -35 A in a 76 A box. The membrane's own centre is
+    taken as the plain mean of
+    its atoms. That assumes the bilayer is not split across the box boundary
+    along the normal, which holds when it sits mid-box.
+    """
+    box = np.asarray(box_lengths, dtype=float)
+    centre = _whole_centroid(permeant_positions, box)
+    membrane_z = float(np.asarray(membrane_positions, dtype=float)[:, axis]
+                       .mean())
+    depth = membrane_z - float(centre[axis])
+    length = float(box[axis])
+    if length > 0:
+        depth -= np.round(depth / length) * length
+    return depth
+
+
 # ═════════════════════════════════════════════════════════════════════════════
 # Local membrane thickness
 # ═════════════════════════════════════════════════════════════════════════════
@@ -1716,8 +1748,9 @@ def build_slab_grid(topology, xtc_files, permeant_resname,
                 perm = u.select_atoms(f"resname {permeant_resname}")
             membrane = u.select_atoms(lipid_sel)
             for _ts in u.trajectory:
-                depths.append(membrane.positions[:, axis].mean()
-                              - perm.positions[:, axis].mean())
+                depths.append(permeant_depth(membrane.positions,
+                                             perm.positions,
+                                             u.dimensions[:3], axis))
         depths = np.asarray(depths, dtype=float)
         z_min = depths.min() - slab_width
         z_max = depths.max() + slab_width
@@ -2798,8 +2831,9 @@ def calculate_selected_slab_profiles(
                     )
                 return _cache[('curv', sp)]
 
-            membrane_z = membrane.positions[:, axis].mean()
-            perm_z     = membrane_z - perm_heavy.positions[:, axis].mean()
+            perm_z     = permeant_depth(membrane.positions,
+                                        perm_heavy.positions,
+                                        u.dimensions[:3], axis)
             slab_idx   = int(np.clip(
                 np.searchsorted(edges, perm_z, side='right') - 1,
                 0, n_slabs - 1
