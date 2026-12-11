@@ -19,6 +19,7 @@ import numpy as np
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.patches import Rectangle
 
 from .pathdata import _check_overwrite
 
@@ -65,6 +66,9 @@ def _plot_importance_bar(
     title="SHAP Feature Importance",
     message="SHAP bar plot saved to",
     top_n=None,
+    errors=None,
+    reference=None,
+    reference_label="best noise feature",
 ):
     """Horizontal bar chart of a per-feature importance score.
 
@@ -76,16 +80,29 @@ def _plot_importance_bar(
     `top_n` keeps only that many highest-valued bars, which is what makes the
     figure legible once a caller has hundreds of features rather than dozens.
     The title then says so. Left as None, every feature is drawn.
+
+    `errors` (one per feature, e.g. the SD over cross-validation folds) are
+    drawn as error bars, and `reference` as a dashed vertical line - the
+    importance a pure-noise feature reached, below which a bar means nothing.
     """
     _check_overwrite(out_path, overw)
-    order = np.argsort(values)  # ascending so most important is at top
+    vals = np.asarray(values, dtype=float)
+    # ascending so most important is at top; NaN counts as least important
+    order = np.argsort(np.where(np.isnan(vals), -np.inf, vals), kind="stable")
     if top_n and top_n > 0 and len(order) > top_n:
         order = order[-top_n:]  # the largest, still ascending
 
     n_shown = len(order)
     fig, ax = plt.subplots(figsize=(6, _fig_inches(0.4, n_shown, 3)))
     y_pos = np.arange(n_shown)
-    ax.barh(y_pos, np.asarray(values)[order], color="#1f77b4")
+    xerr = None
+    if errors is not None:
+        xerr = np.nan_to_num(np.asarray(errors, dtype=float)[order], nan=0.0)
+    ax.barh(y_pos, vals[order], xerr=xerr, color="#1f77b4",
+            error_kw={"elinewidth": 0.8, "ecolor": "#5a5a5a", "capsize": 0})
+    if reference is not None and np.isfinite(reference):
+        ax.axvline(reference, color="#d62728", ls="--", lw=1.0, label=reference_label)
+        ax.legend(fontsize=8, frameon=False, loc="lower right")
     ax.set_yticks(y_pos)
     ax.set_yticklabels([feature_names[i] for i in order], fontsize=9)
     ax.set_xlabel(xlabel)
@@ -104,6 +121,8 @@ def _plot_interface_heatmap(
     value_label="Mean |SHAP|",
     title="Mean |SHAP| across interfaces",
     top_n=None,
+    normalise_rows=False,
+    grey_key=None,
 ):
     """Heatmap of a per-CV score across all interfaces.
 
@@ -115,6 +134,12 @@ def _plot_interface_heatmap(
     `top_n` keeps the columns with the largest value at *any* interface, so a
     CV that only matters late is not dropped for being quiet early. They stay
     in their original order rather than being re-sorted by score.
+
+    `normalise_rows` divides each interface's row by its largest |value|, so
+    the ranking within an interface reads the same whether its model is
+    strong or weak. With `grey_key`, the rows whose result entry has a true
+    value under that key (e.g. an AUC that does not clear its null) are
+    washed out and marked "n.s.": their ranking is not evidence.
     """
     _check_overwrite(out_path, overw)
     valid = [r for r in results if r["ranking"] is not None]
@@ -142,9 +167,14 @@ def _plot_interface_heatmap(
             stacklevel=2,
         )
 
+    if normalise_rows:
+        row_max = np.nanmax(np.abs(mat), axis=1, keepdims=True)
+        mat = np.divide(mat, row_max, out=np.zeros_like(mat), where=row_max > 0)
+
     keep = _top_n_indices(np.nanmax(np.abs(mat), axis=0), top_n)
     shown_names = [cv_names[i] for i in keep]
     mat = mat[:, keep]
+    grey = [bool(grey_key and r.get(grey_key)) for r in valid]
 
     fig, ax = plt.subplots(
         figsize=(_fig_inches(0.9, len(shown_names), 6),
@@ -154,8 +184,13 @@ def _plot_interface_heatmap(
     plt.colorbar(im, ax=ax, label=value_label)
     ax.set_xticks(np.arange(len(shown_names)))
     ax.set_xticklabels(shown_names, rotation=45, ha="right", fontsize=8)
+    for row_i, is_grey in enumerate(grey):
+        if is_grey:
+            ax.add_patch(Rectangle((-0.5, row_i - 0.5), len(shown_names), 1.0,
+                                   facecolor="white", alpha=0.75, edgecolor="none"))
     ax.set_yticks(np.arange(len(valid)))
-    ax.set_yticklabels([f"λ={l:.4f}" for l in lambdas], fontsize=8)
+    ax.set_yticklabels([f"λ={l:.4f}" + ("  n.s." if g else "")
+                        for l, g in zip(lambdas, grey)], fontsize=8)
     ax.set_xlabel("Collective Variable")
     ax.set_ylabel("Interface")
     ax.set_title(title + _truncation_note(len(shown_names), len(cv_names)))

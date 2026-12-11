@@ -369,6 +369,11 @@ def test_every_folder_and_table_is_written(two_sims):
         n = len(z["names"])
         assert z["A_1d"].shape[1] == z["bin_offsets"][-1] and n == len(CVS)
         assert z["frames_A_win"].shape == (len(z["win_edges"]) + 1, n)   # per window and CV
+        for side, n_paths in zip("AB", meta["paths"]):
+            f, p = z[f"frames_{side}_win"], z[f"paths_{side}_win"]
+            assert p.shape == f.shape
+            assert ((p > 0) == (f > 0)).all() and (p <= f).all() and (p <= n_paths).all()
+            assert (p[1:-1].max(axis=0) > 1).all()   # windows hold many paths, not one each
         for j in range(n):
             sl = slice(z["bin_offsets"][j], z["bin_offsets"][j + 1])
             rows = z["A_1d"][z["frames_A_win"][:, j] > 0]
@@ -419,6 +424,19 @@ def test_cv_plot_draws_from_the_tables(two_sims):
         assert (out / "reactive" / name).exists(), name
     assert (out / "reactive" / "profiles" / "cv_profiles_Mem.png").exists()
     assert len(os.listdir(out / "reactive" / "distributions")) == 1
+
+
+def test_window_titles_give_paths_and_frames_per_side():
+    from chiroflux import cv_plot
+
+    lab = {"A": "L", "B": "D"}
+    assert cv_plot._window_title(10, 13.5, lab, 1703, 1874, 23, 1) == (
+        "OP 10 to 13.5\nL 23 paths, 1,703 frames\nD 1 path, 1,874 frames")
+    assert cv_plot._window_title(-25, -20, lab, 3.1e6, 3.4e6, 4454, 4477) == (
+        "OP -25 to -20\nL 4,454 paths, 3.1M frames\nD 4,477 paths, 3.4M frames")
+    # tables written before the path counts were stored: frames only
+    assert cv_plot._window_title(-25, -20, lab, 3.1e6, 3.4e6) == (
+        "OP -25 to -20\nL 3.1M, D 3.4M frames")
 
 
 def test_direction_splits_every_frame_once_and_is_recorded(tmp_path):

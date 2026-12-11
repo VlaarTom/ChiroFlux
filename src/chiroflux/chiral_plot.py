@@ -329,6 +329,13 @@ def plot_free_energy(in_dir):
 
 
 def plot_profiles(in_dir):
+    """
+    depth_profiles.csv: one panel per observable (titled with OBS_LABELS),
+    its mean over the frames in each depth bin for L and D, against depth
+    |OP| (0 = membrane centre).  Observables marked (contact) or (touched
+    lipid) average only the frames at a lipid stereocentre.  For the mirror
+    pairs (cos_chi_n, chi_lz) the dashed line is -D.
+    """
     dp = _read(in_dir, "depth_profiles")
     if dp is None:
         return
@@ -352,13 +359,18 @@ def plot_profiles(in_dir):
             ax.plot(x[ok], y[ok], color=COL["D"], ls="--", lw=1.2, label="-D (mirror null)")
             ax.axhline(0, color=AXIS, lw=0.8)
             ax.legend(loc="lower right", fontsize=7)
-        #ax.set_title(OBS_LABELS.get(name, name), fontsize=8.5)
+        ax.set_title(OBS_LABELS.get(name, name), fontsize=8.5)
         _mark_stages(ax, edges)
     for ax in axes.ravel()[len(names):]:
         ax.set_visible(False)
-    for ax in axes[-1]:
-        ax.set_xlabel("depth |OP| (A)")
-    fig.suptitle("Depth profiles, L vs D (bands: 95% CI)", x=0.01, ha="left", color=INK)
+    # The x label goes on the lowest drawn panel of each column: the last row
+    # is usually only partly filled.
+    for c in range(min(ncol, len(names))):
+        last = c + ncol * ((len(names) - 1 - c) // ncol)
+        axes.ravel()[last].set_xlabel("depth |OP| (Å), 0 = centre")
+    fig.suptitle("Depth profiles, L vs D: each quantity averaged over the frames at each "
+                 "depth (bands: 95% CI; dotted: stage boundaries)",
+                 x=0.01, ha="left", color=INK)
     fig.tight_layout(rect=(0, 0, 1, 0.97))
     _fig_legend(fig)
     _save(fig, in_dir, "chiral_profiles.png")

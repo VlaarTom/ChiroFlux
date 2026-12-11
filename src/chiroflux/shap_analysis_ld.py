@@ -3,7 +3,8 @@
 Given two TIS/RETIS simulations (L and D enantiomers of the same permeating
 molecule), trains a WHAM-weighted classifier to predict which simulation a
 row came from, explains it with SHAP, and runs the same pipeline on control
-problems that contain no chirality.
+problems that contain no chirality. The models, scaling, folds, weighted
+metrics and plots are those of shap-ml (see shap_analysis).
 
 Rows (-rows)
 ------------
@@ -51,12 +52,23 @@ therefore reports L vs D beside
       L vs D on the -run-level CVs alone (box, area per lipid and thickness
       by default), which are taken out of the main model. An AUC above 0.5
       means the two runs' membranes differ whatever the permeant does.
+  lambda_only (crossings only)
+      L vs D on the interface value alone. The rows are the same interfaces
+      for both runs, so this separates them only through how the WHAM
+      weight is spread over the interfaces - a difference in crossing
+      probabilities, not in structure - which the main model also sees.
 
 The AUC table gives each with a 95% interval from a block bootstrap of the
 out-of-fold predictions, and for L vs D the excess over the highest null
 and whether its lower bound clears that null. The controls give a floor, not
 a proof: only a second, independent run of one enantiomer tests the
 replica-to-replica spread.
+
+The early-vs-late controls are explained with SHAP as well, so the ranking
+file can put each CV's L/D importance beside its drift importance
+(ld_over_drift), and ld_vs_drift.png plots one against the other: a CV that
+separates L from D no more than it separates a run's halves is drift. When
+L vs D does not clear its controls the ranking file says so in its header.
 
 WHAM weights: in crossings mode each simulation's weights sum to 1, so both
 carry the same total weight whatever their number of paths; they are pooled
@@ -91,6 +103,7 @@ from .cvs import (
     _apply_cv_mirror,
     _apply_cv_phase_shift,
     _apply_cv_rename,
+    _apply_sincos,
     _apply_z_corrections,
 )
 from .pathdata import (
@@ -107,16 +120,37 @@ from .pathdata import (
 )
 from .plotting import _plot_importance_bar
 from .shap_analysis import (
+    _ADDITIVE_MODELS,
     _MODEL_LABELS,
+    _SHAP_UNITS,
+    DEFAULT_MODELS,
     MODEL_CHOICES,
+    NOISE_NAMES,
+    SCALER_CHOICES,
     SHAP_DEVICE_CHOICES,
     SVM_DEVICE_CHOICES,
+    _add_noise_features,
+    _auc_ci,
+    _brier_skill,
     _calibration_metrics,
+    _class_ess,
+    _correlated_groups,
+    _grid_edge_hits,
+    _importance_label,
+    _importance_spread,
+    _learning_curve,
     _model_shap_kfold,
+    _noise_reference,
     _plot_calibration,
+    _plot_group_importance,
+    _plot_learning_curve,
+    _plot_pr_curve,
     _plot_roc_curves,
     _plot_shap_dependence,
     _plot_shap_summary,
+    _plot_validation_curves,
+    _write_group_table,
+    _write_hpo_table,
 )
 
 ROWS_CHOICES = ("crossings", "frames")
@@ -124,7 +158,11 @@ RUN_LEVEL_DEFAULT = "Box,Mem_APL,Mem_thick"
 
 #: The comparison every unit is about, and the controls reported beside it.
 LD = "L_vs_D"
-NULLS = ("L_early_vs_late", "D_early_vs_late", "run_level")
+NULLS = ("L_early_vs_late", "D_early_vs_late", "run_level", "lambda_only")
+
+#: The fits explained with SHAP: L vs D, and the two drift controls whose
+#: importances say which CVs drift within a run.
+EXPLAINED = (LD, "L_early_vs_late", "D_early_vs_late")
 
 _Z_COLS = [
     "z_NTop", "z_NBot", "z_PTop", "z_PBot",
@@ -512,9 +550,12 @@ def _subsample_windows(fr, windows, max_rows, rng):
 # ── corrections ───────────────────────────────────────────────────────────
 
 
-def _correct(arr, names, *, cos, cos2, exclude, drop_z_ref, mirror, flip, phase, rename):
+def _correct(arr, names, *, cos, cos2, exclude, drop_z_ref, mirror, flip, phase, rename,
+             sincos=None):
     """One simulation's representation and symmetry corrections, in order:
-    angles, z re-referencing, mirror, flip, phase shift, then renaming.
+    angles, z re-referencing, mirror, flip, phase shift, the (sin, cos)
+    expansion of periodic angles, then renaming. The expansion comes after
+    the symmetry corrections, which work in degrees.
     `arr` is (N, N_cvs, M); frames use M = 1."""
     arr, names = _apply_angle_transforms(arr, names, cos, cos2)
     arr, names = _apply_z_corrections(arr, names, _Z_COLS, exclude, drop_ref=drop_z_ref)
@@ -527,6 +568,8 @@ def _correct(arr, names, *, cos, cos2, exclude, drop_z_ref, mirror, flip, phase,
     # φ → φ + 180: periodic phases whose mirror image is half a cycle away
     # (the Cremer-Pople puckering phase).
     arr, names = _apply_cv_phase_shift(arr, names, phase)
+    # φ → (sin φ, cos φ): periodic angles as points on the circle.
+    arr, names = _apply_sincos(arr, names, sincos)
     if rename:
         names = _apply_cv_rename(names, rename)
     return arr, names
@@ -547,60 +590,7 @@ def _balance(w, y, ok):
     return w
 
 
-def _auc_ci(y, score, w, groups, n_boot=200, seed=0):
-    """Weighted ROC AUC of `score` for y = 1 against y = 0, with a 95%
-    percentile interval from a block bootstrap: the fold groups are drawn
-    with replacement within each class, each bringing all of its rows.
-
-    Ties count one half, as in scikit-learn. The interval covers the
-    sampling of the evaluated rows, not the refitting of the models.
-    Returns (auc, lo, hi); NaN where a class is missing.
-    """
-    y = np.asarray(y, dtype=float)
-    score = np.asarray(score, dtype=float)
-    w = np.asarray(w, dtype=float)
-    ok = np.isfinite(y) & np.isfinite(score) & np.isfinite(w)
-    y, s, w, g = y[ok], score[ok], w[ok], np.asarray(groups)[ok]
-    nan = (np.nan, np.nan, np.nan)
-    if not (np.any(y == 0) and np.any(y == 1)):
-        return nan
-
-    _, tie = np.unique(s, return_inverse=True)
-    tie = tie.reshape(-1)
-    n_tie = int(tie.max()) + 1
-    pos = y == 1
-
-    def auc(mult):
-        ww = w * mult
-        w1 = np.bincount(tie, weights=np.where(pos, ww, 0.0), minlength=n_tie)
-        w0 = np.bincount(tie, weights=np.where(pos, 0.0, ww), minlength=n_tie)
-        W1, W0 = w1.sum(), w0.sum()
-        if W1 <= 0 or W0 <= 0:
-            return np.nan
-        below = np.cumsum(w0) - w0
-        return float(np.sum(w1 * (below + 0.5 * w0)) / (W1 * W0))
-
-    point = auc(np.ones(len(y)))
-    if not n_boot:
-        return point, np.nan, np.nan
-    units, unit_of = np.unique(
-        np.asarray(g, dtype=np.int64) * 2 + pos, return_inverse=True
-    )
-    unit_of = unit_of.reshape(-1)
-    unit_pos = units % 2 == 1
-    rng = np.random.default_rng(seed)
-    reps = np.empty(n_boot)
-    for b in range(n_boot):
-        count = np.zeros(len(units))
-        for cls in (False, True):
-            idx = np.flatnonzero(unit_pos == cls)
-            count[idx] = rng.multinomial(len(idx), np.full(len(idx), 1.0 / len(idx)))
-        reps[b] = auc(count[unit_of])
-    lo, hi = np.nanpercentile(reps, [2.5, 97.5])
-    return point, float(lo), float(hi)
-
-
-def _comparisons(sim, pnr, splits, main_cols, run_cols, controls):
+def _comparisons(sim, pnr, splits, main_cols, run_cols, controls, lam_col=None):
     """The problems fitted on one dataset: (name, rows, labels, columns)."""
     every = np.ones(len(sim), dtype=bool)
     out = [(LD, every, sim.astype(float), main_cols)]
@@ -612,48 +602,75 @@ def _comparisons(sim, pnr, splits, main_cols, run_cols, controls):
                     (pnr[rows] >= splits[s]).astype(float), main_cols))
     if run_cols:
         out.append(("run_level", every, sim.astype(float), run_cols))
+    if lam_col is not None:
+        out.append(("lambda_only", every, sim.astype(float), [lam_col]))
     return out
 
 
 def _fit_unit(
     X, sim, w, pnr, groups, names, main_cols, run_cols, splits, report, *,
-    controls, balance, n_boot, seed, fit_kw, where,
+    controls, balance, n_boot, seed, fit_kw, where, lam_col=None, min_ess=0.0,
+    group_corr=0.0, perm_repeats=0,
 ):
-    """Fit L vs D (with SHAP) and its controls (AUC only) on one dataset.
+    """Fit L vs D and its controls on one dataset. L vs D and the two
+    early-vs-late controls are explained with SHAP (EXPLAINED); the run-level
+    and lambda-only controls give an AUC only.
 
     report : [(label, position, mask)], the row subsets whose AUC is
              reported; the first must be the whole dataset, and only it gets
              the per-fold AUCs.
 
-    Returns (main, records). main is None if L vs D had too few blocks;
-    otherwise a dict with its feature matrix, names and _model_shap_kfold
-    result.
+    A comparison is skipped when either class has fewer fold groups than
+    -n-splits or a Kish effective sample size (over paths) below `min_ess`.
+
+    Returns (fits, records). fits maps each fitted EXPLAINED comparison to a
+    dict with its feature matrix, names, labels, weights, fold groups and
+    _model_shap_kfold result; it has no LD entry if L vs D was skipped.
     """
     n_splits = fit_kw["n_splits"]
-    main, records = None, []
-    for name, rows, y, cols in _comparisons(sim, pnr, splits, main_cols, run_cols, controls):
+    fits, records = {}, []
+    path_id = _block_groups(pnr, sim, 1)
+    for name, rows, y, cols in _comparisons(sim, pnr, splits, main_cols, run_cols,
+                                            controls, lam_col):
         idx = np.flatnonzero(rows)
         Xc = X[np.ix_(idx, cols)]
         ok = np.all(np.isfinite(Xc), axis=1)
         wc = _balance(w[idx], y, ok) if balance else w[idx]
         gc = groups[idx]
         blocks = [len(np.unique(gc[ok & (y == c)])) for c in (0.0, 1.0)]
-        base = {"comparison": name, "blocks_0": blocks[0], "blocks_1": blocks[1]}
+        ess = _class_ess(y[ok], wc[ok], path_id[idx][ok])
+        base = {"comparison": name, "blocks_0": blocks[0], "blocks_1": blocks[1],
+                "ess_0": ess[0], "ess_1": ess[1]}
+        reason = None
         if min(blocks) < n_splits:
-            print(f"  {where}{name}: skipped, {blocks[0]} and {blocks[1]} fold "
-                  f"groups in the two classes, fewer than -n-splits {n_splits}.")
+            reason = (f"{blocks[0]} and {blocks[1]} fold groups in the two classes, "
+                      f"fewer than -n-splits {n_splits}")
+        elif min(ess) < min_ess:
+            reason = (f"Kish ESS {ess[0]:.1f} and {ess[1]:.1f} in the two classes, "
+                      f"below -min-ess {min_ess:g}")
+        if reason:
+            print(f"  {where}{name}: skipped, {reason}.")
             for label, position, _ in report:
                 records.append({**base, "unit": label, "position": position})
             continue
 
+        cnames = [names[i] for i in cols]
+        explain = name in EXPLAINED
+        extra = {}
+        fgroups = None
+        if name == LD and group_corr > 0 and perm_repeats > 0:
+            fgroups = _correlated_groups(Xc[ok], cnames, group_corr, seed=seed)
+            extra = {"feature_groups": fgroups, "perm_repeats": perm_repeats}
         print(f"  {where}{name} ({int(ok.sum())} rows) …")
         res = _model_shap_kfold(
-            Xc, y, [names[i] for i in cols], sample_weight=wc, groups=gc,
-            explain=name == LD, **fit_kw,
+            Xc, y, cnames, sample_weight=wc, groups=gc, explain=explain,
+            **extra, **fit_kw,
         )
         fold_auc, proba = res[2], res[5]
-        if name == LD:
-            main = {"X": Xc, "names": [names[i] for i in cols], "result": res}
+        if explain:
+            fits[name] = {"X": Xc, "names": cnames, "result": res, "y": y, "w": wc,
+                          "groups": gc, "feature_groups": fgroups}
+        train = getattr(res, "fold_train_auc", None)
         for k, (label, position, mask) in enumerate(report):
             m = mask[idx]
             auc, lo, hi = _auc_ci(y[m], proba[m], wc[m], gc[m], n_boot=n_boot, seed=seed)
@@ -663,10 +680,12 @@ def _fit_unit(
                 "auc": auc, "lo": lo, "hi": hi,
                 "fold_auc_mean": float(np.nanmean(fold_auc)) if k == 0 else np.nan,
                 "fold_auc_sd": float(np.nanstd(fold_auc)) if k == 0 else np.nan,
+                "train_auc_mean": (float(np.nanmean(train)) if k == 0 and train is not None
+                                   and np.isfinite(train).any() else np.nan),
                 "rows_0": int(np.sum(used & (y == 0))),
                 "rows_1": int(np.sum(used & (y == 1))),
             })
-    return main, records
+    return fits, records
 
 
 def _summarise(records):
@@ -689,7 +708,7 @@ def _summarise(records):
 _TABLE_COLS = (
     "unit", "position", "comparison", "auc", "lo", "hi", "fold_auc_mean",
     "fold_auc_sd", "rows_0", "rows_1", "blocks_0", "blocks_1", "null_max",
-    "excess", "clears_nulls",
+    "excess", "clears_nulls", "train_auc_mean", "ess_0", "ess_1",
 )
 
 
@@ -718,7 +737,7 @@ def _write_auc_table(path, records, header):
 def _print_summary(records):
     """One line per unit: L vs D, the nulls, and the verdict."""
     units = list(dict.fromkeys(r["unit"] for r in records))
-    print("\n  unit           L_vs_D [95%]            L half  D half  run   excess  clears")
+    print("\n  unit           L_vs_D [95%]            L half  D half  run     λ     excess  clears")
     for u in units:
         by = {r["comparison"]: r for r in records if r["unit"] == u}
         ld = by.get(LD, {})
@@ -731,7 +750,7 @@ def _print_summary(records):
               if np.isfinite(ld.get("lo", np.nan)) else " " * 14)
         ex = ld.get("excess", np.nan)
         print(f"  {u:<14} {a(LD)} {ci:<16} {a('L_early_vs_late')}  "
-              f"{a('D_early_vs_late')}  {a('run_level')}  "
+              f"{a('D_early_vs_late')}  {a('run_level')}  {a('lambda_only')}  "
               f"{(f'{ex:+.3f}' if np.isfinite(ex) else '     -')}  "
               f"{_fmt(ld.get('clears_nulls')) or '-'}")
 
@@ -743,6 +762,7 @@ _SERIES_STYLE = {
     "L_early_vs_late": ("#f47230", "s", "L early vs late"),
     "D_early_vs_late": ("#00b894", "^", "D early vs late"),
     "run_level":       ("#f2a600", "D", "run-level CVs, L vs D"),
+    "lambda_only":     ("#7f63c7", "v", "interface value alone, L vs D"),
 }
 
 
@@ -770,6 +790,10 @@ def _plot_auc_controls(records, out_path, xlabel, title, overw=False):
                          np.where(np.isfinite(hi), hi - y, 0.0)])
         ax.errorbar(x, y, yerr=err, color=color, marker=marker, ms=5, lw=1.2,
                     elinewidth=1.0, capsize=0, label=label, zorder=3)
+        train = np.array([r.get("train_auc_mean", np.nan) for r in rs])
+        if name == LD and np.isfinite(train).any():
+            ax.plot(x, train, ls="none", marker=marker, mfc="none", color=color,
+                    label="L vs D, training AUC", zorder=3)
     ax.set_xlabel(xlabel)
     ax.set_ylabel("ROC AUC, out of fold (95% block bootstrap)")
     ax.set_title(title, fontsize=10)
@@ -783,25 +807,124 @@ def _plot_auc_controls(records, out_path, xlabel, title, overw=False):
     print(f"AUC-vs-controls plot saved to {out_path}")
 
 
-def _explain_plots(main, out_dir, model_type, top_n, overw):
-    """The per-model figures of the L vs D fit: beeswarm, importance bar,
-    dependence, ROC and calibration."""
-    shap_values, mean_abs_shap, _, fold_roc, oof_true, oof_proba = main["result"]
+def _fit_weights(fit):
+    """The weights a fit was evaluated with: those _model_shap_kfold used
+    (rescaled to mean 1), else the ones it was given."""
+    w = getattr(fit["result"], "weights", None)
+    return fit["w"] if w is None else w
+
+
+def _drift_importance(fits):
+    """Per-feature importance in each early-vs-late control, aligned with the
+    L vs D features: {"L": array, "D": array}, for the halves explained."""
+    out = {}
+    for half in ("L", "D"):
+        fit = fits.get(f"{half}_early_vs_late")
+        if fit is None or fit["names"] != fits[LD]["names"]:
+            continue
+        imp = np.asarray(fit["result"][1], dtype=float)
+        if np.isfinite(imp).any():
+            out[half] = imp
+    return out
+
+
+def _plot_ld_vs_drift(ld_imp, drift, names, out_path, units, overw=False, label_n=12):
+    """Each CV's L/D importance against its importance for telling the early
+    from the late half of a run (the larger of L's and D's halves).
+
+    The two come from the same model type on the same features, so they are
+    in the same units. A CV on or below the diagonal separates L from D no
+    better than it separates two stretches of one run: drift, not chirality.
+    """
+    _check_overwrite(out_path, overw)
+    d = np.nanmax(np.vstack(list(drift.values())), axis=0)
+    x, y = np.asarray(d, dtype=float), np.asarray(ld_imp, dtype=float)
+    ok = np.isfinite(x) & np.isfinite(y) & ((x > 0) | (y > 0))
+    if not ok.any():
+        return
+    fig, ax = plt.subplots(figsize=(5.6, 5.2))
+    pos = np.concatenate([x[ok & (x > 0)], y[ok & (y > 0)]])
+    lo = float(pos.min()) / 2.0 if len(pos) else 1e-6
+    hi = float(pos.max()) * 2.0 if len(pos) else 1.0
+    xc, yc = np.clip(x, lo, None), np.clip(y, lo, None)
+    is_noise = np.array([n in NOISE_NAMES for n in names])
+    ax.plot([lo, hi], [lo, hi], color="#9c9c9c", ls="--", lw=1.0, label="L/D = drift")
+    ax.scatter(xc[ok & ~is_noise], yc[ok & ~is_noise], s=14, color="#257de0", alpha=0.8,
+               label="CV")
+    if (ok & is_noise).any():
+        ax.scatter(xc[ok & is_noise], yc[ok & is_noise], s=30, marker="x",
+                   color="#d62728", label="noise feature")
+    for j in [j for j in np.argsort(np.nan_to_num(y, nan=-np.inf))[::-1] if ok[j]][:label_n]:
+        ax.annotate(names[j], (xc[j], yc[j]), fontsize=6, xytext=(3, 2),
+                    textcoords="offset points")
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlim(lo, hi)
+    ax.set_ylim(lo, hi)
+    ax.set_xlabel(f"early vs late half, max of L and D ({units})")
+    ax.set_ylabel(f"L vs D ({units})")
+    ax.set_title("Importance for L vs D against drift within a run", fontsize=10)
+    ax.legend(fontsize=7, frameon=False, loc="upper left")
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    print(f"L/D-vs-drift importance plot saved to {out_path}")
+
+
+def _explain_plots(fits, out_dir, model_type, top_n, overw, top_n_bar=30, seed=0):
+    """The per-model figures of the L vs D fit: weighted beeswarm, importance
+    bar (fold spread, noise line), dependence, ROC, precision-recall,
+    calibration, validation curves, grouped importance and L/D against drift.
+
+    Returns (brier, ece, brier_skill, group_rows) of the L vs D fit."""
+    main = fits[LD]
+    res = main["result"]
+    shap_values, mean_abs_shap, _, fold_roc, oof_true, oof_proba = res
     X, names = main["X"], main["names"]
+    w = _fit_weights(main)
+    units = _SHAP_UNITS[model_type]
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    top = top_n_bar or None
     if shap_values is not None:
-        _plot_shap_summary(shap_values, X, names, str(out_dir / "shap_beeswarm.png"), overw=overw)
+        _plot_shap_summary(shap_values, X, names, str(out_dir / "shap_beeswarm.png"),
+                           overw=overw, sample_weight=w, units=units, seed=seed,
+                           max_display=top or len(names))
+    sd, _, _ = _importance_spread(getattr(res, "fold_importance", None))
     _plot_importance_bar(
         mean_abs_shap, names, str(out_dir / "shap_bar.png"), overw=overw,
-        xlabel="Mean permutation importance" if model_type == "svm" else "Mean |SHAP value|",
-        title="Feature Importance (permutation)" if model_type == "svm" else "SHAP Feature Importance",
+        xlabel=_importance_label(model_type),
+        title="Feature importance (permutation)" if model_type == "svm" else "SHAP feature importance",
+        top_n=top, errors=sd, reference=_noise_reference(mean_abs_shap, names),
     )
     if shap_values is not None:
-        _plot_shap_dependence(shap_values, X, names, str(out_dir), prefix="", top_n=top_n, overw=overw)
-    _plot_roc_curves(fold_roc, str(out_dir / "roc.png"), overw=overw)
-    _plot_calibration(oof_true, oof_proba, str(out_dir / "calibration.png"), overw=overw)
-    return _calibration_metrics(oof_true, oof_proba)
+        _plot_shap_dependence(shap_values, X, names, str(out_dir), prefix="", top_n=top_n,
+                              overw=overw, sample_weight=w, units=units, seed=seed,
+                              interactions=model_type not in _ADDITIVE_MODELS)
+    _plot_roc_curves(fold_roc, str(out_dir / "roc.png"), overw=overw,
+                     fold_train_auc=getattr(res, "fold_train_auc", None))
+    _plot_pr_curve(oof_true, getattr(res, "oof_score", oof_proba), w,
+                   str(out_dir / "pr.png"), overw=overw)
+    _plot_calibration(oof_true, oof_proba, str(out_dir / "calibration.png"), overw=overw,
+                      sample_weight=w)
+    hpo = getattr(res, "hpo", None)
+    if hpo:
+        _plot_validation_curves(hpo, str(out_dir / "validation_curves.png"), overw=overw)
+        _write_hpo_table(str(out_dir / "hpo.txt"), hpo, overw=overw)
+        for key, value, folds in _grid_edge_hits(hpo):
+            print(f"  NOTE: the inner search chose {key}={value:g} (fold {', '.join(map(str, folds))}), "
+                  "at the end of its search grid; the optimum may lie beyond it.")
+    drift = _drift_importance(fits)
+    if drift and np.isfinite(np.asarray(mean_abs_shap, dtype=float)).any():
+        _plot_ld_vs_drift(mean_abs_shap, drift, names, str(out_dir / "ld_vs_drift.png"),
+                          units, overw=overw)
+    group_rows = _plot_group_importance(
+        res, names, str(out_dir / "group_importance.png"), overw=overw, top_n=top,
+        sample_weight=w,
+    )
+    brier, ece = _calibration_metrics(oof_true, oof_proba, sample_weight=w)
+    skill = _brier_skill(oof_true, oof_proba, w)[0]
+    return brier, ece, skill, group_rows
 
 
 def _split_list(value):
@@ -823,12 +946,13 @@ def shap_enantiomer(
     # ── Dataset construction ──────────────────────────────────────────────
     paths: Annotated[str, typer.Option("-paths", help="Which paths to include: 'all', 'reactive', 'nonreactive'", rich_help_panel=panels.DATASET)] = "all",
     nskip: Annotated[int, typer.Option("-nskip", help="Skip first nskip rows of each infretis_data.txt", rich_help_panel=panels.DATASET)] = 1000,
-    force_interfaces: Annotated[bool, typer.Option("-force-interfaces", help="Allow different interface counts between L and D; both grids are resampled to the shorter length via linear interpolation before averaging into a common grid", rich_help_panel=panels.DATASET)] = False,
+    force_interfaces: Annotated[bool, typer.Option("-force-interfaces", help="Allow different interface counts between L and D: each interface of the run with fewer is paired, in order, with the nearest interface of the other, and each pair is averaged into the common grid", rich_help_panel=panels.DATASET)] = False,
     reweight: Annotated[bool, typer.Option("-reweight/-no-reweight", help="Weight each row by its path's WHAM weight (training, AUC and permutation importance), unbiasing across the TIS ensembles; disable to give every path weight 1.", rich_help_panel=panels.DATASET)] = True,
     rows: Annotated[str, typer.Option("-rows", help="What a row is. 'crossings': each path's first crossing of each interface, one model for all of them, lambda as a feature (the flux through each interface). 'frames': every frame inside each -slabs window, one model per window, L and D weighted equally in it (the equilibrium distributions at matched depth, as in cv-compare; the right rows for a structural L/D question)", rich_help_panel=panels.DATASET)] = "crossings",
     slabs: Annotated[Optional[str], typer.Option("-slabs", help="-rows frames: order-parameter windows, either edges 'e0,e1,e2' (adjacent windows) or 'lo:hi,lo:hi' (any windows, gaps allowed). Default: between consecutive interfaces, e.g. -slabs -16:-13.5,-10.6:-7.7", rich_help_panel=panels.DATASET)] = None,
     stride: Annotated[int, typer.Option("-stride", help="-rows frames: keep every Nth frame of each path. Consecutive frames are nearly identical, so thinning costs little information and much memory", rich_help_panel=panels.DATASET)] = 5,
     max_rows: Annotated[int, typer.Option("-max-rows", help="-rows frames: at most this many rows per simulation and window, drawn at random (-seed); 0 = no cap", rich_help_panel=panels.DATASET)] = 100000,
+    min_ess: Annotated[float, typer.Option("-min-ess", help="Skip a comparison where either class has a Kish effective sample size, (Σw)²/Σw² over its paths (a path's rows summed), below this", rich_help_panel=panels.DATASET)] = 10.0,
 
     # ── CV selection ──────────────────────────────────────────────────────
     cv_cols: Annotated[Optional[str], typer.Option("-cv-cols", help="Comma-separated CV columns to use; default = all except -op-col", rich_help_panel=panels.SELECT)] = None,
@@ -841,7 +965,11 @@ def shap_enantiomer(
     # ── CV corrections (representation) ───────────────────────────────────
     angle_cols: Annotated[Optional[str], typer.Option("-angle-cols", help="CV columns in degrees → cos(θ)  [asymmetric molecule]", rich_help_panel=panels.REPR)] = None,
     sym_angle_cols: Annotated[Optional[str], typer.Option("-sym-angle-cols", help="CV columns in degrees → cos²(θ)  [symmetric molecule, or any angle whose reference vector has an arbitrary sign]", rich_help_panel=panels.REPR)] = None,
+    sincos_cols: Annotated[Optional[str], typer.Option("-sincos-cols", help="Comma-separated substrings of PERIODIC CVs in degrees (dihedrals, phases) to replace by sin(φ) and cos(φ), in both simulations, after the mirror and phase-shift corrections: -179° and 179° are then neighbours, and the sign the mirror acts on is kept", rich_help_panel=panels.REPR)] = None,
     drop_z_ref: Annotated[bool, typer.Option("-drop-z-ref", help="Remove the z-reference column (z_Memb) from the feature set after z-corrections are applied; the column is still used as the reference during correction", rich_help_panel=panels.REPR)] = False,
+    scaler: Annotated[str, typer.Option("-scaler", help=f"Feature scaling, fitted on each training fold only; choices: {', '.join(SCALER_CHOICES)}. 'auto': a quantile map to a normal distribution for logreg and svm, none for the trees and the GAM", rich_help_panel=panels.REPR)] = "auto",
+    noise: Annotated[bool, typer.Option("-noise/-no-noise", help="Add a pure-noise feature, noise_gauss (new for every row), to the main model and the drift controls as a reference: a CV ranked below it carries nothing usable", rich_help_panel=panels.REPR)] = True,
+    block_noise: Annotated[bool, typer.Option("-block-noise", help="Also add noise_block, constant over each fold group: the importance a model gives to recognising blocks of the run, which is what a run-identity CV offers it. A diagnostic - a flexible model memorises the training groups through it, which lowers the held-out AUC", rich_help_panel=panels.REPR)] = False,
 
     # ── CV corrections (symmetry, per simulation) ─────────────────────────
     mirror_l: Annotated[Optional[str], typer.Option("-mirror-l", help="Enantiomer mirror (θ → −θ) for the L simulation: comma-separated substrings (a trailing '$' anchors one to the end of the name, e.g. '_tilt$' leaves Mem_u_tiltN alone); matching CVs are multiplied by -1. Also for a column that already holds a cosine against +z (Mem_*_tilt, PRO_mode_*) in a run entered from the other face, where -flip would give 180 - cos. For SIGNED chirality-odd CVs such as dihedrals in [-180,180], where L has φ and D has −φ. Not for arccos angles in [0,180] - use -flip-l (applied after z-corrections, before renaming)", rich_help_panel=panels.SYMMETRY)] = None,
@@ -852,23 +980,28 @@ def shap_enantiomer(
     phase_shift_d: Annotated[Optional[str], typer.Option("-phase-shift-d", help="Half-turn phase advance (φ → φ + 180, wrapped to (-180,180]) for the D simulation: comma-separated substrings. For PERIODIC PHASES whose mirror image is half a cycle away rather than negated - e.g. the Cremer-Pople puckering phase PRO_CP_phi2, whose mirror is φ+180, not −φ (applied after z-corrections, before renaming)", rich_help_panel=panels.SYMMETRY)] = None,
 
     # ── Model and training ────────────────────────────────────────────────
-    models: Annotated[str, typer.Option("-models", help=f"Comma-separated models to run; choices: {', '.join(MODEL_CHOICES)}", rich_help_panel=panels.MODEL)] = "rf,gbm,lgbm,logreg,svm",
+    models: Annotated[str, typer.Option("-models", help=f"Comma-separated models to run; choices: {', '.join(MODEL_CHOICES)}", rich_help_panel=panels.MODEL)] = DEFAULT_MODELS,
     n_splits: Annotated[int, typer.Option("-n-splits", help="Number of stratified group CV folds", rich_help_panel=panels.MODEL)] = 5,
     block: Annotated[int, typer.Option("-block", help="Fold groups are blocks of this many consecutive path numbers of one simulation, so a stretch of slow membrane drift stays in one fold; 1 = one path per group", rich_help_panel=panels.MODEL)] = 250,
-    controls: Annotated[bool, typer.Option("-controls/-no-controls", help="Also fit the controls with the same pipeline (AUC only, no SHAP): each run's early vs late half, and L vs D on the -run-level CVs alone. The L vs D AUC means something only above them", rich_help_panel=panels.MODEL)] = True,
+    controls: Annotated[bool, typer.Option("-controls/-no-controls", help="Also fit the controls with the same pipeline: each run's early vs late half (with SHAP, for the drift importance of every CV), L vs D on the -run-level CVs alone, and in -rows crossings on the interface value alone. The L vs D AUC means something only above them", rich_help_panel=panels.MODEL)] = True,
     n_boot: Annotated[int, typer.Option("-n-boot", help="Block-bootstrap replicates for the AUC intervals; 0 = none", rich_help_panel=panels.MODEL)] = 200,
-    n_estimators: Annotated[int, typer.Option("-n-estimators", help="Trees per RandomForest / GradientBoosting", rich_help_panel=panels.MODEL)] = 300,
-    optimize: Annotated[bool, typer.Option("-optimize", help="Run random hyperparameter search before the main k-fold loop; best params override -n-estimators and model defaults. Each control is searched the same way", rich_help_panel=panels.MODEL)] = False,
+    n_estimators: Annotated[int, typer.Option("-n-estimators", help="Trees per RandomForest / GradientBoosting; for LightGBM the most it may use, early stopping on held-out training rows picks the number", rich_help_panel=panels.MODEL)] = 300,
+    optimize: Annotated[bool, typer.Option("-optimize", help="Nested random hyperparameter search inside every outer training fold, on grouped inner folds; writes validation curves. Each control is searched the same way", rich_help_panel=panels.MODEL)] = False,
     n_search_iter: Annotated[int, typer.Option("-n-search-iter", help="Number of random hyperparameter configurations to evaluate when -optimize is set", rich_help_panel=panels.MODEL)] = 20,
-    seed: Annotated[int, typer.Option("-seed", help="Random seed for fold splits, models, row caps and the bootstrap", rich_help_panel=panels.MODEL)] = 42,
+    tune_c: Annotated[bool, typer.Option("-tune-c/-fixed-c", help="logreg and gam: choose the penalty C on grouped inner folds of every training fold, also without -optimize (a 1-D search; every control is tuned the same way). -fixed-c uses C = 1", rich_help_panel=panels.MODEL)] = True,
+    group_corr: Annotated[float, typer.Option("-group-corr", help="Group CVs whose pairwise |Spearman ρ| is at least this, and report each group's summed SHAP and the drop in L/D AUC when it is permuted as a whole; 0 = no groups", rich_help_panel=panels.MODEL)] = 0.8,
+    perm_repeats: Annotated[int, typer.Option("-perm-repeats", help="Permutations per group and test fold for the grouped permutation importance of L vs D; 0 = skip it", rich_help_panel=panels.MODEL)] = 5,
+    learning_curve: Annotated[bool, typer.Option("-learning-curve", help="Also refit L vs D on 20-100% of the training fold groups and plot validation and training AUC against that fraction", rich_help_panel=panels.MODEL)] = False,
+    seed: Annotated[int, typer.Option("-seed", help="Random seed for fold splits, models, row caps, noise features and the bootstrap", rich_help_panel=panels.MODEL)] = 42,
     n_jobs: Annotated[int, typer.Option("-n-jobs", help="CPU cores, also for reading the CV files in -rows frames; -1 = all", rich_help_panel=panels.MODEL)] = -1,
     shap_device: Annotated[str, typer.Option("-shap-device", help="Where to compute tree SHAP values: 'auto' uses shap's CUDA TreeSHAP when a usable GPU is present and falls back to the multi-core CPU explainer otherwise, 'gpu' fails instead of falling back, 'cpu' forces the CPU path. Explaining dominates a fold's runtime, so this is the main speed knob; attributions agree between the two to float rounding.", rich_help_panel=panels.MODEL)] = "auto",
     svm_device: Annotated[str, typer.Option("-svm-device", help="Where to fit the SVM: 'auto' uses cuML on the GPU when available and falls back to scikit-learn otherwise, 'gpu' fails instead of falling back, 'cpu' forces scikit-learn. Only affects -models svm. The SVM path is dominated by permutation importance, which is predict-bound: ~78x faster on the GPU, rankings agreeing to Spearman 0.9998.", rich_help_panel=panels.MODEL)] = "auto",
 
     # ── Output ────────────────────────────────────────────────────────────
-    out: Annotated[str, typer.Option("-out", help="Base name for ranking files; '_<model>_<paths>.txt' is appended, and the AUC table with the controls goes to '_<model>_<paths>_auc.txt'", rich_help_panel=panels.OUTPUT)] = "shap_ld_ranking.txt",
+    out: Annotated[str, typer.Option("-out", help="Base name for ranking files; '_<model>_<paths>.txt' is appended, the AUC table with the controls goes to '_<model>_<paths>_auc.txt' and the CV groups to '_<model>_<paths>_groups.txt'", rich_help_panel=panels.OUTPUT)] = "shap_ld_ranking.txt",
     plot_dir: Annotated[str, typer.Option("-plot-dir", help="Base name for root directory for plots; each model gets a subdirectory, and in -rows frames each window one below it", rich_help_panel=panels.OUTPUT)] = "ld_plots",
     top_n: Annotated[int, typer.Option("-top-n", help="Top N CVs for SHAP dependence plots", rich_help_panel=panels.OUTPUT)] = 5,
+    top_n_bar: Annotated[int, typer.Option("-top-n-bar", help="CVs shown in the importance bar charts and the beeswarm; 0 = all", rich_help_panel=panels.OUTPUT)] = 30,
     overw: Annotated[bool, typer.Option("-O", help="Overwrite existing files", rich_help_panel=panels.OUTPUT)] = False,
 ):
     """L vs D enantiomer SHAP analysis: which CVs distinguish the two simulations?
@@ -883,8 +1016,14 @@ def shap_enantiomer(
 
     With one run per enantiomer the classifier separates runs, not only
     enantiomers. The controls fit the same pipeline to each run's early vs
-    late half and to the -run-level CVs alone, and the AUC table reports
-    L vs D beside them with block-bootstrap intervals.
+    late half, to the -run-level CVs alone and (crossings) to λ alone, and
+    the AUC table reports L vs D beside them with block-bootstrap intervals.
+    The early-vs-late fits are explained too, so every CV's L/D importance
+    can be read against its drift importance.
+
+    Models default to logreg, gam and lgbm; every metric and SHAP average is
+    weighted, two noise features give the importance floor, and groups of
+    correlated CVs are reported together (see shap-ml).
     """
     # ── Resolve full paths from directory + filename components ───────────
     toml_l_path   = str(Path(dir_l) / toml_l)
@@ -908,6 +1047,8 @@ def shap_enantiomer(
         raise typer.BadParameter("-block must be at least 1.")
     if stride < 1:
         raise typer.BadParameter("-stride must be at least 1.")
+    if scaler not in SCALER_CHOICES:
+        raise typer.BadParameter(f"-scaler {scaler!r} — choose from {SCALER_CHOICES}.")
     if svm_device not in SVM_DEVICE_CHOICES:
         raise typer.BadParameter(
             f"svm-device={svm_device!r} — choose from {SVM_DEVICE_CHOICES}."
@@ -988,7 +1129,7 @@ def shap_enantiomer(
 
     def _outputs(model_type):
         stem = Path(out).parent / f"{out_stem}_{model_type}_{paths}"
-        return f"{stem}{out_suffix}", f"{stem}_auc.txt"
+        return f"{stem}{out_suffix}", f"{stem}_auc.txt", f"{stem}_groups.txt"
 
     if overw is False:
         for model_type in model_list:
@@ -997,7 +1138,7 @@ def shap_enantiomer(
 
     # ── Load both simulations ─────────────────────────────────────────────
     fix = dict(cos=cos_cols_list, cos2=cos2_cols_list, drop_z_ref=drop_z_ref,
-               rename=rename_pairs)
+               rename=rename_pairs, sincos=_split_list(sincos_cols))
     rng = np.random.default_rng(seed)
     if rows == "crossings":
         print("Loading L simulation …")
@@ -1090,6 +1231,7 @@ def shap_enantiomer(
             "label": "all", "X": X, "sim": y, "w": w, "pnr": pnr_rows,
             "groups": groups, "report": report, "plot_dir": "",
             "main_cols": main_cols + [C], "run_cols": run_cols + [C] if run_cols else [],
+            "lam_col": C,
         })
         print(
             f"L: {int(np.sum(is_plus_l))} plus-ensemble paths  |  "
@@ -1117,7 +1259,7 @@ def shap_enantiomer(
                 "pnr": pnr_rows, "groups": _block_groups(pnr_rows, sim, block),
                 "report": [(label, 0.5 * (lo + hi), np.ones(len(sim), dtype=bool))],
                 "plot_dir": f"slab_{lo:g}_{hi:g}",
-                "main_cols": main_cols, "run_cols": run_cols,
+                "main_cols": main_cols, "run_cols": run_cols, "lam_col": None,
             })
         print(
             f"L: {len(fr_l['paths'])} paths  |  D: {len(fr_d['paths'])} paths  |  "
@@ -1131,40 +1273,63 @@ def shap_enantiomer(
     print(f"Fold groups: blocks of {block} path number(s); early/late split at path "
           f"{splits[0]:g} (L) and {splits[1]:g} (D).")
 
+    # ── Noise features: in every unit, for the main model and the halves ──
+    if noise or block_noise:
+        for k, u in enumerate(units):
+            u["X"], new_names = _add_noise_features(
+                u["X"], names, u["groups"], seed + k, block=block_noise)
+            if not noise:   # block noise only
+                u["X"] = np.delete(u["X"], len(names), axis=1)
+                new_names = new_names[:len(names)] + new_names[len(names) + 1:]
+        noise_cols = list(range(len(names), len(new_names)))
+        for u in units:
+            u["main_cols"] = u["main_cols"] + noise_cols
+        names = list(new_names)
+
     fit_common = dict(
         n_splits=n_splits, n_estimators=n_estimators, n_jobs=n_jobs,
         shap_device=shap_device, svm_device=svm_device, random_state=seed,
-        optimize=optimize, n_search_iter=n_search_iter,
+        optimize=optimize, n_search_iter=n_search_iter, scaler=scaler, tune_c=tune_c,
     )
 
     # ── Run each model ─────────────────────────────────────────────────────
     for model_type in model_list:
         label = _MODEL_LABELS[model_type]
+        units_lbl = _SHAP_UNITS[model_type]
         sep = "=" * 62
         print(f"\n{sep}\n  Model: {label}\n  Paths: {paths}  |  rows: {rows}\n{sep}\n")
         model_plot_dir = Path(full_plot_dir) / model_type
         model_plot_dir.mkdir(parents=True, exist_ok=True)
-        model_out, auc_out = _outputs(model_type)
+        model_out, auc_out, groups_out = _outputs(model_type)
         fit_kw = dict(fit_common, model_type=model_type)
 
         start = datetime.datetime.now()
-        records, ranked = [], []
+        records, ranked, group_rows = [], [], []
         for u in units:
             where = "" if rows == "crossings" else f"[{u['label']}] "
-            main, recs = _fit_unit(
+            fits, recs = _fit_unit(
                 u["X"], u["sim"], u["w"], u["pnr"], u["groups"], names,
                 u["main_cols"], u["run_cols"], splits, u["report"],
                 controls=controls, balance=rows == "frames", n_boot=n_boot,
-                seed=seed, fit_kw=fit_kw, where=where,
+                seed=seed, fit_kw=fit_kw, where=where, lam_col=u["lam_col"],
+                min_ess=min_ess, group_corr=group_corr, perm_repeats=perm_repeats,
             )
             records += recs
-            if main is None:
+            if LD not in fits:
                 continue
-            brier, ece = _explain_plots(
-                main, model_plot_dir / u["plot_dir"], model_type, top_n, overw
+            plot_sub = model_plot_dir / u["plot_dir"]
+            brier, ece, skill, g_rows = _explain_plots(
+                fits, plot_sub, model_type, top_n, overw, top_n_bar=top_n_bar, seed=seed,
             )
-            print(f"  {where}calibration: Brier = {brier:.4f}   ECE = {ece:.4f}")
-            ranked.append((u["label"], main, brier, ece))
+            group_rows += [{"unit": u["label"], **r} for r in g_rows]
+            print(f"  {where}calibration (weighted): Brier = {brier:.4g}   "
+                  f"skill = {skill:+.3f}   ECE = {ece:.4g}")
+            if learning_curve:
+                main = fits[LD]
+                lc = _learning_curve(main["X"], main["y"], main["names"], main["w"],
+                                     main["groups"], **fit_kw)
+                _plot_learning_curve(lc, str(plot_sub / "learning_curve.png"), overw=overw)
+            ranked.append((u["label"], fits, brier, ece))
         print(f"Done in {datetime.datetime.now() - start}.")
 
         _summarise(records)
@@ -1174,41 +1339,88 @@ def shap_enantiomer(
             f"block {block}, {'WHAM-weighted' if reweight else 'unweighted'}",
             "auc: weighted ROC AUC of the out-of-fold predictions; lo/hi: 95% "
             f"block bootstrap ({n_boot} replicates) over the fold groups",
-            "classes: L_vs_D and run_level 0 = L, 1 = D; *_early_vs_late "
-            f"0 = early, 1 = late half (split at path {splits[0]:g} for L, "
-            f"{splits[1]:g} for D)",
+            "classes: L_vs_D, run_level and lambda_only 0 = L, 1 = D; "
+            f"*_early_vs_late 0 = early, 1 = late half (split at path {splits[0]:g} "
+            f"for L, {splits[1]:g} for D)",
             "null_max: highest control AUC of the unit; clears_nulls: L_vs_D's "
             "lower bound is above it",
+            "train_auc_mean: mean weighted AUC of the fold models on their own "
+            "training rows; ess_0/ess_1: Kish effective sample size of each class, "
+            "over paths",
         ])
         _plot_auc_controls(
             records, str(model_plot_dir / "auc_controls.png"),
             xlabel="interface λ" if rows == "crossings" else "window midpoint (order parameter)",
             title=f"{label}: L vs D beside its controls ({rows})", overw=overw,
         )
+        if group_rows:
+            _write_group_table(groups_out, group_rows, units_lbl, unit_key="unit")
+            print(f"CV groups saved to {groups_out}.")
 
         if not ranked:
             print(f"No window had enough fold groups for L vs D; no ranking for {model_type}.")
             continue
-        with open(model_out, "w") as f:
-            if rows == "crossings":
-                _, _, brier, ece = ranked[0]
-                f.write(f"# calibration: Brier={brier:.6f} ECE={ece:.6f}\n")
-                f.write("# model\tpaths\trank\tfeature\tmean_abs_shap\tmean_fold_AUC\n")
-            else:
-                f.write("# one model per window; calibration per window in brier/ece\n")
-                f.write("# model\tpaths\tslab\trank\tfeature\tmean_abs_shap\t"
-                        "mean_fold_AUC\tbrier\tece\n")
-            for slab, main, brier, ece in ranked:
-                _, mean_abs_shap, fold_auc, *_ = main["result"]
-                fold_mean = float(np.nanmean(fold_auc))
-                order = np.argsort(mean_abs_shap)[::-1]
-                for rank, idx in enumerate(order, 1):
-                    feat = main["names"][idx]
-                    if rows == "crossings":
-                        f.write(f"{model_type}\t{paths}\t{rank}\t{feat}\t"
-                                f"{mean_abs_shap[idx]:.6f}\t{fold_mean:.4f}\n")
-                    else:
-                        f.write(f"{model_type}\t{paths}\t{slab}\t{rank}\t{feat}\t"
-                                f"{mean_abs_shap[idx]:.6f}\t{fold_mean:.4f}\t"
-                                f"{brier:.6f}\t{ece:.6f}\n")
+        _write_ld_ranking(model_out, ranked, records, model_type, paths, rows)
         print(f"Ranking saved to {model_out}.")
+
+
+def _g(v, spec=".6g"):
+    return "" if v is None or not np.isfinite(v) else format(float(v), spec)
+
+
+def _rank(v):
+    return "" if v is None or not np.isfinite(v) else str(int(v))
+
+
+def _write_ld_ranking(path, ranked, records, model_type, paths, rows):
+    """The L vs D ranking, one block per unit. The columns of earlier
+    versions come first; the fold spread and the drift importances (the
+    same CV's mean |SHAP| for each run's early vs late half) follow, with
+    ld_over_drift = L/D importance over the larger drift importance."""
+    verdict = {r["unit"]: r for r in records if r["comparison"] == LD}
+    with open(path, "w") as f:
+        f.write(f"# importance: {_importance_label(model_type)}\n")
+        for slab, _, _, _ in ranked:
+            rec = verdict.get(slab, {})
+            if rec.get("clears_nulls") is False or not np.isfinite(rec.get("auc", np.nan)):
+                f.write(
+                    f"# WARNING unit {slab}: L_vs_D AUC {rec.get('auc', np.nan):.3f} "
+                    f"[{rec.get('lo', np.nan):.3f}, {rec.get('hi', np.nan):.3f}] does not "
+                    f"clear its controls (highest {rec.get('null_max', np.nan):.3f}); this "
+                    "ranking describes what separates the two runs, not the enantiomers\n"
+                )
+        tail = "sd_folds\trank_min\trank_max\tdrift_L\tdrift_D\tld_over_drift"
+        if rows == "crossings":
+            _, _, brier, ece = ranked[0]
+            f.write(f"# calibration: Brier={brier:.6f} ECE={ece:.6f}\n")
+            f.write(f"# model\tpaths\trank\tfeature\tmean_abs_shap\tmean_fold_AUC\t{tail}\n")
+        else:
+            f.write("# one model per window; calibration per window in brier/ece\n")
+            f.write("# model\tpaths\tslab\trank\tfeature\tmean_abs_shap\t"
+                    f"mean_fold_AUC\tbrier\tece\t{tail}\n")
+        for slab, fits, brier, ece in ranked:
+            main = fits[LD]
+            _, mean_abs_shap, fold_auc, *_ = main["result"]
+            fold_mean = float(np.nanmean(fold_auc))
+            sd, rmin, rmax = _importance_spread(getattr(main["result"], "fold_importance", None))
+            drift = _drift_importance(fits)
+            dl = drift.get("L", np.full(len(mean_abs_shap), np.nan))
+            dd = drift.get("D", np.full(len(mean_abs_shap), np.nan))
+            order = np.argsort(np.nan_to_num(mean_abs_shap, nan=-np.inf))[::-1]
+            for rank, idx in enumerate(order, 1):
+                feat = main["names"][idx]
+                dmax = np.nanmax([dl[idx], dd[idx]]) if np.isfinite([dl[idx], dd[idx]]).any() else np.nan
+                ratio = mean_abs_shap[idx] / dmax if np.isfinite(dmax) and dmax > 0 else np.nan
+                extra = "\t".join((
+                    _g(None if sd is None else sd[idx]),
+                    _rank(None if rmin is None else rmin[idx]),
+                    _rank(None if rmax is None else rmax[idx]),
+                    _g(dl[idx]), _g(dd[idx]), _g(ratio, ".4g"),
+                ))
+                if rows == "crossings":
+                    f.write(f"{model_type}\t{paths}\t{rank}\t{feat}\t"
+                            f"{mean_abs_shap[idx]:.6f}\t{fold_mean:.4f}\t{extra}\n")
+                else:
+                    f.write(f"{model_type}\t{paths}\t{slab}\t{rank}\t{feat}\t"
+                            f"{mean_abs_shap[idx]:.6f}\t{fold_mean:.4f}\t"
+                            f"{brier:.6f}\t{ece:.6f}\t{extra}\n")

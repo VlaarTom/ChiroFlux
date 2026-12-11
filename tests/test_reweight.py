@@ -115,6 +115,8 @@ def test_shap_ml_passes_the_requested_weights(sim, monkeypatch, tmp_path, reweig
             toml=str(root / "infretis.toml"), data=str(root / "infretis_data.txt"),
             cv_dir=str(root / "ML"), nskip=0, n_splits=2, models="logreg",
             reweight=reweight, out=str(tmp_path / "r.txt"),
+            # six paths: one per fold group, and no effective-size floor
+            block=1, min_ess=0,
             plot_dir=str(tmp_path / "plots"),
         )
     expected = wham if reweight else np.ones_like(wham)
@@ -153,6 +155,9 @@ def test_shap_enantiomer_passes_the_requested_weights(tmp_path, monkeypatch, rew
 
     dir_l = _write_sim(tmp_path / "L")
     dir_d = _write_sim(tmp_path / "D")
+    for d in (dir_l, dir_d):        # shap-enantiomer reads <run>/analysis/ML_mda
+        (d / "analysis").mkdir()
+        (d / "analysis" / "ML_mda").symlink_to(d / "ML", target_is_directory=True)
     _, wham = _wham_weights(dir_l)
     seen = {}
 
@@ -165,7 +170,7 @@ def test_shap_enantiomer_passes_the_requested_weights(tmp_path, monkeypatch, rew
     with pytest.raises(_Captured):
         shap_analysis_ld.shap_enantiomer(
             dir_l=str(dir_l), dir_d=str(dir_d), nskip=0, n_splits=2,
-            models="logreg", reweight=reweight, block=1,
+            models="logreg", reweight=reweight, block=1, min_ess=0,
         )
     # one row per (path, interface), L then D
     per_path = wham if reweight else np.ones_like(wham)

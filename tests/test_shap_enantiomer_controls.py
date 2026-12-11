@@ -17,12 +17,15 @@ pytestmark = pytest.mark.filterwarnings("ignore::UserWarning")
 
 INTERFACES = [0.0, 1.0, 2.0]
 N_FRAMES = 40
+#: Where shap-enantiomer reads each run's CV files.
+CV_SUBDIR = ("analysis", "ML_mda")
 
 
 def _write_sim(root, n_paths=60, shift=0.0, drift=0.0, box=6.8, seed=0):
-    """infretis.toml, infretis_data.txt and ML/<pnr>.txt for one run."""
+    """infretis.toml, infretis_data.txt and analysis/ML_mda/<pnr>.txt for one run."""
     rng = np.random.default_rng(seed)
-    (root / "ML").mkdir(parents=True)
+    ml = root.joinpath(*CV_SUBDIR)
+    ml.mkdir(parents=True)
     (root / "infretis.toml").write_text(f"[simulation]\ninterfaces = {INTERFACES}\n")
     rows = []
     for k in range(n_paths):
@@ -43,7 +46,7 @@ def _write_sim(root, n_paths=60, shift=0.0, drift=0.0, box=6.8, seed=0):
         ]
         lines += [f"{o:.4f} {a:.4f} {b:.4f} {c:.4f} 0.0"
                   for o, a, b, c in zip(op, perm, dr, bx)]
-        (root / "ML" / f"{pnr}.txt").write_text("\n".join(lines) + "\n")
+        (ml / f"{pnr}.txt").write_text("\n".join(lines) + "\n")
     (root / "infretis_data.txt").write_text("\n".join(rows) + "\n")
     return root
 
@@ -177,14 +180,14 @@ def test_frames_are_the_rows_inside_the_windows(tmp_path):
     root = _write_sim(tmp_path / "L", n_paths=12)
     windows = [(0.2, 0.9), (1.3, 1.8)]
     common = (str(root / "infretis.toml"), str(root / "infretis_data.txt"),
-              str(root / "ML"), "OP_Lamb", None, None, 0, windows)
+              str(root.joinpath(*CV_SUBDIR)), "OP_Lamb", None, None, 0, windows)
     fr = _load_slab_frames(*common, stride=3)
 
     pnr, maxop, f, w = _load_path_table(str(root / "infretis_data.txt"), 0, 3)
     weight = dict(zip(pnr, _compute_path_weights(maxop, f, w, np.array(INTERFACES))))
     want_op, want_x, want_p = [], [], []
     for p in pnr:
-        data = np.loadtxt(root / "ML" / f"{p}.txt", skiprows=4)[::3]
+        data = np.loadtxt(root.joinpath(*CV_SUBDIR, f"{p}.txt"), skiprows=4)[::3]
         keep = np.zeros(len(data), bool)
         for lo, hi in windows:
             keep |= (data[:, 0] >= lo) & (data[:, 0] < hi)
@@ -240,10 +243,16 @@ def test_crossings_controls_get_the_right_rows_and_columns(runs, tmp_path, monke
     monkeypatch.setattr(shap_analysis_ld, "_model_shap_kfold", _recording_kfold(calls))
     shap_analysis_ld.shap_enantiomer(**_args(tmp_path, *runs))
 
-    main, l_half, d_half, run = calls
-    assert main["explain"] and not any(c["explain"] for c in (l_half, d_half, run))
-    assert main["names"] == ["perm", "drift", "z_Memb", "lambda"]   # BoxXY moved out
+    main, l_half, d_half, run, lam = calls
+    # L vs D and the drift halves are explained; the AUC-only controls not
+    assert main["explain"] and l_half["explain"] and d_half["explain"]
+    assert not run["explain"] and not lam["explain"]
+    # BoxXY moved out; the noise reference comes last
+    assert main["names"] == ["perm", "drift", "z_Memb", "lambda", "noise_gauss"]
+    assert l_half["names"] == main["names"]
     assert run["names"] == ["BoxXY", "lambda"]
+    assert lam["names"] == ["lambda"]
+    assert lam["n"] == main["n"]
     assert l_half["n"] + d_half["n"] == main["n"]
     # the halves are split on a block edge: no group holds both halves
     for half in (l_half, d_half):
@@ -262,7 +271,7 @@ def test_frames_mode_balances_each_window(runs, tmp_path, monkeypatch):
     shap_analysis_ld.shap_enantiomer(**_args(
         tmp_path, *runs, rows="frames", slabs="0,1,2", stride=2, max_rows=300,
     ))
-    assert len(calls) == 8                                   # 2 windows x 4 fits
+    assert len(calls) == 8                     # 2 windows x 4 fits, no lambda in frames
     for c in calls:
         assert "lambda" not in c["names"]
         for cls in (0.0, 1.0):                               # 1:1 prior per fit
@@ -307,11 +316,32 @@ def test_each_control_finds_its_planted_signal(runs, tmp_path, rows):
         assert auc["D_early_vs_late"] < 0.75    # D does not
     if rows == "crossings":                     # and per interface, from the same fit
         assert {r["unit"] for r in table} == {"all", "0", "1", "2"}
+        # both runs cross the same interfaces: lambda alone tells them apart
+        # only through the weights, which here are alike
+        lam = next(r for r in table if r["unit"] == "all" and r["comparison"] == "lambda_only")
+        assert abs(float(lam["auc"]) - 0.5) < 0.15
+    else:
+        assert not any(r["comparison"] == "lambda_only" for r in table)
+    main = next(r for r in table if r["unit"] == units[0] and r["comparison"] == "L_vs_D")
+    assert float(main["ess_0"]) > 10 and float(main["train_auc_mean"]) > 0.5
 
-    ranking = (tmp_path / "rank_logreg_all.txt").read_text()
-    assert "BoxXY" not in ranking and "perm" in ranking
+    text = (tmp_path / "rank_logreg_all.txt").read_text()
+    assert "BoxXY" not in text and "perm" in text
+    # the run-level control reaches 1.0, so L vs D cannot clear it
+    assert "# WARNING" in text
+    lines = text.splitlines()
+    cols = next(ln[2:] for ln in lines if ln.startswith("# model")).split("\t")
+    rank = [dict(zip(cols, ln.split("\t"))) for ln in lines if not ln.startswith("#")]
+    first = {r["feature"]: r for r in rank if r.get("slab", units[0]) == units[0]}
+    # perm separates L from D far better than it separates a run's halves;
+    # drift separates L's halves at least as well as it separates L from D
+    assert float(first["perm"]["ld_over_drift"]) > 3
+    assert float(first["drift"]["ld_over_drift"]) < 1.5
+    assert float(first["drift"]["drift_L"]) > float(first["drift"]["drift_D"])
+
     plots = tmp_path / "plots" / "all" / "logreg"
     assert (plots / "auc_controls.png").exists()
     sub = [""] if rows == "crossings" else ["slab_0_1", "slab_1_2"]
     for s in sub:
-        assert (plots / s / "shap_bar.png").exists()
+        for name in ("shap_bar.png", "ld_vs_drift.png", "pr.png", "calibration.png"):
+            assert (plots / s / name).exists(), name

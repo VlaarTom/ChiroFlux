@@ -354,12 +354,24 @@ def _count(n):
     return f"{n:,.0f}"
 
 
-def _window_panel(ax, m, w, sl, x, cv, lab, mirror, n_a, n_b, lo, hi, fmin, hmin):
+def _window_title(lo, hi, lab, n_a, n_b, p_a=None, p_b=None):
+    """A window panel's title: its OP range and, per side, the paths and
+    frames behind it.  The paths say how much the window rests on: a
+    thousand frames can come from a handful of paths.  Tables written before
+    the path counts were stored (p_a None) give the frames alone."""
+    if p_a is None or p_b is None:
+        return f"{_win_label(lo, hi)}\n{lab['A']} {_count(n_a)}, {lab['B']} {_count(n_b)} frames"
+    return "\n".join([_win_label(lo, hi)] + [
+        f"{lab[s]} {int(p):,} path{'' if p == 1 else 's'}, {_count(n)} frames"
+        for s, p, n in (("A", p_a, n_a), ("B", p_b, n_b))])
+
+
+def _window_panel(ax, m, w, sl, x, cv, lab, mirror, n_a, n_b, lo, hi, fmin, hmin,
+                  p_a=None, p_b=None):
     """One window's histograms of one CV.  A side is drawn with at least
     fmin frames; the window is tested (q markers) with hmin on both sides;
     a window without frames keeps its place, empty."""
-    title = f"{_win_label(lo, hi)}\n{lab['A']} {_count(n_a)}, {lab['B']} {_count(n_b)} frames"
-    ax.set_title(title, loc="left", fontsize=8)
+    ax.set_title(_window_title(lo, hi, lab, n_a, n_b, p_a, p_b), loc="left", fontsize=8)
     ax.set_xlabel(cv)
     if n_a <= 0 and n_b <= 0:
         ax.set_xticks([])
@@ -417,7 +429,9 @@ def plot_distributions(in_dir, meta, dist, names):
         j = all_names.index(cv)
         fA_op, fB_op = per_cv("frames_A_op", j), per_cv("frames_B_op", j)
         fA_w, fB_w = per_cv("frames_A_win", j), per_cv("frames_B_win", j)
-        thin = (fA_op < fmin) | (fB_op < fmin)
+        pA_w, pB_w = ((per_cv("paths_A_win", j), per_cv("paths_B_win", j))
+                      if "paths_A_win" in m else (None, None))
+        thin =(fA_op < fmin) | (fB_op < fmin)
         has = (fA_w + fB_w) > 0
         rows = [(side, ws) for side, ws in all_rows if has[ws].any()]
         sl = slice(off[j], off[j + 1])
@@ -461,7 +475,8 @@ def plot_distributions(in_dir, meta, dist, names):
             for k, w in enumerate(ws):
                 ax = fig.add_subplot(gs[r, k])
                 _window_panel(ax, m, w, sl, x, cv, lab, mirror, fA_w[w], fB_w[w], wlo[w],
-                              whi[w], fmin, hmin)
+                              whi[w], fmin, hmin,
+                              *((pA_w[w], pB_w[w]) if pA_w is not None else ()))
                 if k == 0:
                     ax.set_ylabel(f"{side_label}\nfraction of frames")
         handles = [Line2D([], [], color=SIDE["A"], ls=LS["A"], label=lab["A"]),

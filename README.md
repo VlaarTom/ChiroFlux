@@ -1235,9 +1235,9 @@ and the comparison refuses mismatched `-z-range`, `-z-bin-width`,
 
 **Command:** `shap-ml`
 
-Fits WHAM-weighted classifiers (random forest, logistic regression, gradient
-boosting, LightGBM, SVM) per interface and explains them with SHAP, to rank
-which CVs decide whether a path is reactive. A typical single-simulation run:
+Fits WHAM-weighted classifiers per interface in grouped cross-validation and
+explains them with SHAP, to rank which CVs decide whether a path is reactive.
+A typical single-simulation run:
 
 ```bash
 chiroflux shap-ml    -toml infretis.toml -data infretis_data.txt -cv-dir ML
@@ -1250,6 +1250,130 @@ chiroflux shap-ml    -toml infretis.toml -data infretis_data.txt -cv-dir ML
 Accepts [`-no-reweight`](#unweighted-runs-the--no-reweight-flag). The two GPU
 flags below apply to `shap-enantiomer` too; installing their packages is under
 [GPU acceleration](#gpu-acceleration).
+
+#### Models
+
+`-models` defaults to `logreg,gam,lgbm`. The three differ in what they can
+express, so comparing their AUCs says what the CV–label relation needs:
+
+| model | what it is | SHAP |
+| --- | --- | --- |
+| `logreg` | logistic regression on quantile-normalised CVs, C chosen on inner folds; `-optimize` also tries L1 and elastic net | exact, `coef·(x − weighted mean)`, log-odds |
+| `gam` | additive model: one cubic spline per CV (in the CV's quantile), L2-penalised logistic fit with C chosen on inner folds, no interactions | exact, the fitted curve of each CV; log-odds |
+| `lgbm` | LightGBM, regularised: 15 leaves, ≥ max(20, 0.5% of rows) per leaf, row/column subsampling, L2, learning rate 0.05; the number of trees is set by early stopping on a grouped fifth of the training rows | TreeSHAP, log-odds |
+| `rf`, `gbm` | random forest, scikit-learn gradient boosting | TreeSHAP; `rf` in **probability**, so its importances are not comparable with the others |
+| `svm` | RBF SVM, `gamma='scale'`, no class re-weighting; probabilities by out-of-fold Platt scaling | none: permutation importance (drop in weighted AUC) |
+
+`gam ≈ logreg` means each CV acts linearly; `gam > logreg` means non-linear
+but additive; `lgbm > gam` means interactions matter. The SVM is O(n²), not
+calibrated and not explainable with SHAP, which is why it is no longer a
+default.
+
+#### Folds, scaling and the hyperparameter search
+
+- **`-block`** (default 250): fold groups are blocks of 250 consecutive path
+  numbers, as in `shap-enantiomer`, so slowly drifting membrane CVs cannot
+  carry a stretch of the run from training into test. `-block 1` gives one
+  group per path.
+- **`-scaler`** (default `auto`): fitted on each training fold only. `auto`
+  gives `logreg` and `svm` a quantile map to a normal distribution — the
+  contact CVs are zero-inflated with skewness 2–10, and a z-score leaves their
+  outliers dominating the penalty — and the tree models and the GAM nothing.
+  `standard`, `power` (Yeo-Johnson), `quantile` and `none` force one.
+- **`-sincos-cols`**: periodic CVs in degrees (dihedrals, phases) become
+  `sin(φ)` and `cos(φ)`, so −179° and 179° are neighbours while the sign of φ
+  survives (`cos` alone merges φ with −φ).
+- Constant columns are left out of the fit and keep importance 0.
+- **`-tune-c`** (on; `-fixed-c` gives C = 1): `logreg` and `gam` choose their
+  penalty C on three grouped inner folds of every training fold, also
+  without `-optimize`. The best C moves by decades between interfaces,
+  because the data term Σ wᵢ·lossᵢ grows with the weighted reactive share,
+  from ~1e-3 at the first interface to ~0.5 further out. On the L entry
+  stage the chosen C fell from ≈ 1 (GAM) and ≈ 0.3 (logreg) at the first
+  interface to 0.001–0.01 (GAM) and 0.0003–0.001 (logreg) at the last ones;
+  a fixed C = 1 lost up to 0.08 (GAM) and 0.05 (logreg) held-out AUC there,
+  and never won by more than 0.001. Calibration improved with it: the GAM's
+  Brier skill at λ = −23.7 went from −1.16 to −0.01. The search takes about
+  twice the time per interface.
+- **`-optimize`** runs a *nested* random search over all of a model's
+  hyperparameters: inside every outer training fold, `-n-search-iter`
+  candidates are scored on three grouped inner folds (scaler refitted in
+  each), and the best is fitted and tested on the outer fold. The grids reach
+  the regularising side (small trees, large leaves, strong L2, C down to
+  1e-4) on log scales.
+- Both searches choose by the **weighted AUC of the inner out-of-fold scores
+  pooled** over the inner folds — the metric the outer loop reports. The
+  mean of per-fold AUCs cannot choose a penalty: shrinking all coefficients
+  by one factor leaves the ranking inside a fold unchanged, so it drifts to
+  an extreme C whose predictions all sit near each fold's prevalence, and
+  pooling the folds then ranks rows by fold (in a planted test the pooled
+  AUC fell 0.81 → 0.69). Weighted log-loss was tried as well: at a reactive
+  share of 1e-3 it is barely below that of predicting the prevalence, set
+  by a few heavy paths, and on the L entry data it chose C ≈ 0.01 and cost
+  0.01–0.03 AUC. It is reported, not used. Both searches write
+  `interface_NNN_validation_curves.png` (inner validation and training AUC
+  and log-loss per hyperparameter value, the chosen values marked) and
+  `interface_NNN_hpo.txt`, and print a note when a chosen value sits at the
+  end of its grid.
+- **`-learning-curve`** refits on 20–100% of the training fold groups and plots
+  validation and training AUC against that fraction.
+- **`-min-ess`** (default 10) skips an interface where either class has a Kish
+  effective sample size (Σw)²/Σw² below it. The WHAM weights of a stage span
+  5–7 decades: ~7000 plus paths are worth a few hundred, and the reactive
+  class at a late interface can be worth a handful whatever its row count.
+
+#### Evaluation
+
+Every metric uses the WHAM weights (rescaled to mean 1), since the weighted
+reactive share is 1e-3 to 1e-6 while the rows are 10–40% reactive:
+
+- the per-fold ROC curves are weighted, so the area drawn is the AUC in the
+  legend; the title gives the mean training AUC beside it;
+- the pooled out-of-fold AUC gets a 95% block-bootstrap interval (`-n-boot`)
+  and is compared with **`-null-perms`** refits of the whole pipeline on
+  shuffled (label, weight) pairs; `auc_vs_lambda.png` draws all three per
+  interface;
+- `interface_NNN_pr.png`: weighted precision–recall with its average
+  precision against the prevalence (log axis below 5%);
+- `interface_NNN_calibration.png`: weighted reliability diagram in bins of
+  equal weight (log–log below 5% prevalence), with the weighted Brier score,
+  its skill against always predicting the prevalence, and the ECE.
+
+#### Reading the importances
+
+- **Noise reference.** `-noise` (on) adds `noise_gauss`, new for every row;
+  the bar chart draws its importance as a dashed line. A CV below it carries
+  nothing usable. `-block-noise` adds `noise_block`, constant per fold group —
+  the importance a model gives to recognising blocks of the run — but a
+  flexible model memorises the training groups through it and loses held-out
+  AUC, so it is a diagnostic, not on by default.
+- **Weighted SHAP.** Mean |SHAP| is a weighted mean; the beeswarm draws rows in
+  proportion to their weight and states the Kish ESS; the dependence plots
+  draw weighted rows coloured by the CV with the strongest interaction
+  (`shap.utils.approximate_interactions`), the weighted mean SHAP per bin
+  (for the GAM, its fitted curve) and the weighted histogram of the CV. For
+  `logreg` and `gam` the dots are one colour — an additive model has no
+  interactions — and their spread at a given x is the fitted curve
+  differing between the folds.
+- **Fold spread.** The bar chart's error bars are the SD of the importance
+  over the folds; the ranking file adds that SD and the best and worst rank
+  over the folds.
+- **Correlated CVs.** `-group-corr` (default 0.8) groups CVs whose pairwise
+  |Spearman ρ| is at least 0.8 (26 CV pairs are above 0.9 in the entry
+  stage). Correlated CVs split one importance between them, so each group
+  gets its summed SHAP and, with `-perm-repeats` (default 5), the drop in
+  held-out AUC when the whole group is permuted together. For `logreg` and
+  `gam` the permuted score is exact without predicting again (a group's
+  terms just move between rows), which made the GAM ~8× faster per
+  interface on the real data.
+- `interface_heatmap.png` normalises each interface's row to its maximum and
+  washes out interfaces whose AUC interval does not clear the null (`n.s.`).
+
+Per model it writes `<out>_<model>.txt` (the ranking; the first seven
+columns as before, then `sd_folds`, `rank_min`, `rank_max`, the AUC interval,
+training and null AUC), `<out>_<model>_auc.txt` (per interface: rows, ESS,
+prevalence, AUCs, `fails_null`, Brier, Brier skill, ECE, AP, or why it was
+skipped) and `<out>_<model>_groups.txt`.
 
 #### GPU SHAP: the `-shap-device` flag
 
@@ -1281,8 +1405,9 @@ Batches are capped at 2000 rows to bound VRAM rather than host RAM.
 
 This applies to `rf` and `gbm`. LightGBM is handed a `DataFrame`, and shap's
 GPU TreeSHAP warns that categorical features are unsupported there, so that
-model stays on the CPU — it explains in milliseconds either way. `logreg` uses
-`LinearExplainer` and `svm` uses permutation importance, so neither is affected.
+model stays on the CPU — it explains in milliseconds either way. `logreg` and
+`gam` have exact closed-form SHAP values and `svm` uses permutation
+importance, so none of them is affected.
 
 Note this accelerates *explaining*. Fitting is the other 0.6% — for the SVM,
 which is not a tree model and is dominated by permutation importance instead,
@@ -1311,14 +1436,20 @@ warning and the package behaves exactly as before.
 Same as [`shap-ml`](#shap_analysis), but the label is *which of two
 simulations* a path came from (e.g. L and D enantiomers). It takes a *root
 directory* per simulation and expects the `.toml`, the data file and the CV
-folder inside it:
+folder `analysis/ML_mda/` inside it:
 
 ```bash
 chiroflux shap-enantiomer          -dir-l /path/to/L/folder/ -dir-d /path/to/D/folder/
 ```
 
+The models, `-scaler`, `-sincos-cols` (applied after the mirror and phase
+corrections, which work in degrees), `-noise`, `-block-noise`, `-group-corr`,
+`-perm-repeats`, `-min-ess` (counted over paths: a path's rows are summed),
+`-tune-c`, `-optimize`, `-learning-curve` and the weighted evaluation plots
+are those of [`shap-ml`](#shap_analysis); every control tunes C the same way.
+
 `-crossings-l` and `-crossings-d` name a [`prepare-crossings`](#crossings) table
-inside each folder, read instead of its `ML/`. The `CX_` columns from the
+inside each folder, read instead of its `analysis/ML_mda/`. The `CX_` columns from the
 `chiral-extract` cache need their own symmetry corrections; see
 [The chiral-extract columns](#the-chiral-extract-columns).
 
@@ -1387,16 +1518,25 @@ columns first. Two settings guard against this:
   hundreds of paths; `cv-compare`'s blocking analysis asks 250–500 paths for
   them. `-block 1` restores one group per path. A run whose simulations have
   fewer blocks than `-n-splits` stops with an error.
-- **`-controls`** (on by default): the same pipeline, with AUC only and no
-  SHAP, is fitted to three problems that contain no chirality:
+- **`-controls`** (on by default): the same pipeline is fitted to problems
+  that contain no chirality:
 
   | control | what it is | AUC above 0.5 means |
   | --- | --- | --- |
-  | `L_early_vs_late`, `D_early_vs_late` | the first against the second half of one run, split at the median path number on a block edge, same features | drift within that run |
+  | `L_early_vs_late`, `D_early_vs_late` | the first against the second half of one run, split at the median path number on a block edge, same features; explained with SHAP too | drift within that run |
   | `run_level` | L vs D on the `-run-level` CVs alone (default `Box,Mem_APL,Mem_thick`), which leave the main model | the two runs' membranes differ, whatever the permeant does |
+  | `lambda_only` (crossings) | L vs D on the interface value alone | the WHAM weight is spread differently over the interfaces (crossing probabilities differ), which the main model sees through λ |
 
   `-run-level ''` keeps those CVs in the main model and drops that control;
-  `-no-controls` skips all three.
+  `-no-controls` skips all of them.
+
+Because the halves are explained, the ranking file puts each CV's drift
+importance beside its L/D importance (`drift_L`, `drift_D`, and
+`ld_over_drift` = L/D importance over the larger drift importance), and
+`ld_vs_drift.png` plots one against the other. A CV at or below the diagonal
+separates L from D no better than it separates two stretches of one run. When
+L vs D does not clear its controls, the ranking file opens with a `WARNING`
+line saying its ranking describes the runs, not the enantiomers.
 
 Each model writes `<out>_<model>_<paths>_auc.txt`. Its rows are for every
 interface (crossings, plus `all`) or every window (frames), and for each
@@ -1404,8 +1544,8 @@ comparison:
 
 - the weighted AUC of the out-of-fold predictions, with a 95% interval from
   a block bootstrap over the fold groups (`-n-boot`);
-- the per-fold AUCs;
-- the rows and fold groups per class.
+- the per-fold AUCs and the mean training AUC (`train_auc_mean`);
+- the rows, fold groups and Kish ESS (`ess_0`, `ess_1`) per class.
 
 The `L_vs_D` rows add three columns:
 
@@ -1413,8 +1553,8 @@ The `L_vs_D` rows add three columns:
 - `excess`, the L vs D AUC minus `null_max`;
 - `clears_nulls`, whether the L vs D lower bound lies above `null_max`.
 
-`auc_controls.png` in the model's plot folder draws the four along the order
-parameter.
+`auc_controls.png` in the model's plot folder draws them along the order
+parameter, with the L vs D training AUC as open markers.
 
 Read L vs D only where it clears its nulls. Even then it is a floor, not a
 proof: the halves measure drift within one run, not the spread between

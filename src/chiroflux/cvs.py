@@ -5,7 +5,8 @@ their column names - no file access, no simulation concepts. They cover the
 adjustments needed before CVs from different sources are comparable:
 
 * angle columns in degrees folded to cos/cos2 so that periodicity does not
-  make two identical configurations look far apart;
+  make two identical configurations look far apart, or periodic ones
+  expanded to (sin, cos) so that the sign of the angle survives too;
 * z-coordinates re-referenced to a membrane centre;
 * per-simulation enantiomer mirrors (theta -> -theta), opposite-leaflet entry
   flips (theta -> 180 - theta) and renames, used to put two simulations into
@@ -286,6 +287,67 @@ def _apply_cv_phase_shift(cv_array, cv_names, phase_shift_substrings):
             shifted > 180.0, shifted - 360.0, shifted
         )
     return cv_array, cv_names
+
+
+def _apply_sincos(cv_array, cv_names, sincos_substrings):
+    """Replace each periodic angle column by its sine and cosine.
+
+    A dihedral or phase on (-180, 180] is a point on a circle: -179 and 179
+    degrees are neighbours, but as numbers they are the two ends of the axis,
+    so a linear model, a spline or a tree split sees them as opposites.
+    cos(phi) alone joins the ends but merges phi with -phi, which for a
+    chirality-odd dihedral throws away exactly the sign L and D differ by.
+    The pair (sin phi, cos phi) keeps both: the circle, and its orientation.
+
+    Apply it after the symmetry corrections (mirror, phase shift), which work
+    in degrees. Column j becomes "sin(<name>)" at j and "cos(<name>)" at
+    j + 1; every other column keeps its order.
+
+    Parameters
+    ----------
+    cv_array           : (N_paths, N_cvs, N_interfaces) float array, degrees.
+    cv_names           : list of CV column name strings.
+    sincos_substrings  : list of substrings (a trailing '$' anchors one to the
+                         end of the name); every matching column is expanded.
+                         Columns already holding a cosine are skipped.
+
+    Returns
+    -------
+    cv_array : copy with one more column per expanded angle.
+    cv_names : updated names.
+    """
+    if not sincos_substrings:
+        return cv_array, cv_names
+    cols, names = [], []
+    matched = False
+    for i, name in enumerate(cv_names):
+        col = cv_array[:, i:i + 1, :]
+        if not _matches_any(name, sincos_substrings) or name.startswith(("cos(", "cos2(", "sin(")):
+            cols.append(col)
+            names.append(name)
+            continue
+        finite = col[np.isfinite(col)]
+        if finite.size and np.abs(finite).max() > 360.0:
+            warnings.warn(
+                f"'{name}' has values beyond ±360 (max |x| {np.abs(finite).max():.1f}); "
+                "it does not look like an angle in degrees, so it is left as is.",
+                stacklevel=2,
+            )
+            cols.append(col)
+            names.append(name)
+            continue
+        rad = np.deg2rad(col)
+        cols += [np.sin(rad), np.cos(rad)]
+        names += [f"sin({name})", f"cos({name})"]
+        matched = True
+        print(f"  Transformed '{name}' → sin({name}), cos({name})  [periodic angle]")
+    if not matched:
+        warnings.warn(
+            f"-sincos-cols: no CV matches {sincos_substrings}; nothing expanded.",
+            stacklevel=2,
+        )
+        return cv_array, cv_names
+    return np.concatenate(cols, axis=1), names
 
 
 def _apply_cv_rename(cv_names, rename_pairs):

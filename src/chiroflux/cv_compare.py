@@ -22,7 +22,8 @@ The results are collected in a few tables, which `chiroflux cv-plot` draws:
                       standardised effect d = difference / pooled SD
   distributions.csv   the distribution of every CV per OP window, compared
                       bin by bin; distributions.npz holds the same for the
-                      figures, plus the OP x value maps of every CV
+                      figures, plus the OP x value maps of every CV and
+                      the frames and paths behind each window
   shifts.csv          per CV and window, HOW the distributions differ: a
                       shift (mean, median), a change of spread (SD) or of a
                       tail (10th / 90th percentile), each with CI and q, and
@@ -1566,8 +1567,8 @@ def analyse_folder(sideA, sideB, folder, weighting, labels, out_dir, plan, vbins
     sB, fB, nB = binned_sums(vB, WB, xiB, sideB.prof, sideB.prof_groups, keys, grid.n_op)
     prof = profile_table(sA, sB, fA, fB, nA, nB, plan, grid, min_frames)
     hkeys = {"H": np.float32, "C": np.float64, "S": np.float64, "S2": np.float64}
-    hA, wA, _ = binned_sums(vA, WA, xiA, sideA.hist, sideA.hist_groups, hkeys, grid.n_win)
-    hB, wB, _ = binned_sums(vB, WB, xiB, sideB.hist, sideB.hist_groups, hkeys, grid.n_win)
+    hA, wA, pwA = binned_sums(vA, WA, xiA, sideA.hist, sideA.hist_groups, hkeys, grid.n_win)
+    hB, wB, pwB = binned_sums(vB, WB, xiB, sideB.hist, sideB.hist_groups, hkeys, grid.n_win)
     dist, shift, arrays = distribution_tables(hA, hB, wA, wB, plan, vbins, grid,
                                               hist_min_frames)
     rank = ranking_table(prof, shift)
@@ -1587,6 +1588,7 @@ def analyse_folder(sideA, sideB, folder, weighting, labels, out_dir, plan, vbins
         "value_edges": np.concatenate(vbins.edges),
         "op_edges": grid.op_edges, "win_edges": grid.win_edges,
         "frames_A_op": fA, "frames_B_op": fB, "frames_A_win": wA, "frames_B_win": wB,
+        "paths_A_win": pwA, "paths_B_win": pwB,
     })
     np.savez_compressed(os.path.join(out_dir, "distributions.npz"), **arrays)
 

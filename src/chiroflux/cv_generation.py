@@ -1618,6 +1618,22 @@ def _init_system(gromacs_input="../gromacs_input"):
     _SYSTEM_READY = True
 
 
+def open_segment(topology, xtc):
+    """A Universe on one trajectory segment, its frame offsets rebuilt.
+
+    MDAnalysis otherwise loads the offset index saved next to the .xtc
+    (.<name>_offsets.npz). A process killed while writing one - a job time
+    limit, the OOM killer, a full quota - leaves it empty, and MDAnalysis only
+    survives a corrupt index that raises ValueError/IOError: an empty one
+    raises EOFError from np.load, and every later run of that path fails the
+    same way. The saved index is no use here anyway: each path's offset files
+    are deleted once it is read (remove_offset_files), so the index is built
+    from the frame headers either way.
+    """
+    _require_mdanalysis()
+    return mda.Universe(topology, xtc, refresh_offsets=True)
+
+
 def gather_path_arrays(plan, path_folder):
     """
     Read exactly the frames `plan` names, in path order, and return every raw
@@ -1675,7 +1691,7 @@ def gather_path_arrays(plan, path_folder):
     # consecutive, so out_i simply advances across the whole path.
     out_i = -1
     for fname, frame_indices in traj_plan_segments(plan):
-        u = mda.Universe(topol_file, os.path.join(path_folder, fname))
+        u = open_segment(topol_file, os.path.join(path_folder, fname))
         n_avail = len(u.trajectory)
 
         for frame_i in frame_indices:

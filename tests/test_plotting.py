@@ -56,6 +56,38 @@ class TestImportanceBar:
             _plot_importance_bar(np.array([1.0]), ["a"], str(out))
 
 
+class TestImportanceReferences:
+    """Fold spread and the noise floor are drawn only when given, so the
+    other callers (statistics, dynamics) get the figure they always got."""
+
+    def test_error_bars_and_noise_line_change_the_figure(self, tmp_path):
+        values, names = np.array([0.3, 0.9, 0.1]), ["a", "b", "c"]
+        plain, extra = tmp_path / "plain.png", tmp_path / "extra.png"
+        _plot_importance_bar(values, names, str(plain))
+        _plot_importance_bar(values, names, str(extra), errors=np.array([0.05, 0.2, np.nan]),
+                             reference=0.2)
+        assert plain.read_bytes() != extra.read_bytes()
+
+    def test_nan_importance_counts_as_least_important(self, tmp_path):
+        out = tmp_path / "bar.png"
+        _plot_importance_bar(np.array([np.nan, 1.0, 2.0]), ["a", "b", "c"], str(out), top_n=2)
+        assert out.stat().st_size > 0
+
+    def test_heatmap_rows_can_be_normalised_and_greyed(self, tmp_path):
+        results = [
+            {"lambda": 0.1, "ranking": [("cv_a", 0.5), ("cv_b", 0.2)], "fails_null": True},
+            {"lambda": 0.9, "ranking": [("cv_a", 0.1), ("cv_b", 0.7)]},
+        ]
+        names = ["cv_a", "cv_b"]
+        files = {}
+        for key, kw in {"plain": {}, "norm": {"normalise_rows": True},
+                        "grey": {"grey_key": "fails_null"}}.items():
+            files[key] = tmp_path / f"{key}.png"
+            _plot_interface_heatmap(results, names, str(files[key]), **kw)
+        data = {k: f.read_bytes() for k, f in files.items()}
+        assert len(set(data.values())) == 3
+
+
 class TestInterfaceHeatmap:
     @staticmethod
     def _results():
